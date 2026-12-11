@@ -24,7 +24,7 @@ See [Key Concepts](https://fmottes.github.io/jax-morph/concepts.html) and usage 
 ---
 ## Installation
 
-jax-morph requires Python 3.11 or later.
+jax-morph requires Python 3.12 or later.
 
 ```bash
 pip install jax-morph

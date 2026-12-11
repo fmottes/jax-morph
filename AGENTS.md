@@ -36,7 +36,7 @@ complete `s_0, ..., s_n` history; `trajectory_logp` scores it with live reconstr
 
 ## Tech stack & tooling
 
-- Python >=3.11, managed by **uv** (`.venv`, committed `uv.lock`).
+- Python >=3.12, managed by **uv** (`.venv`, committed `uv.lock`).
 - **Equinox** (PyTree modules), **JAX**, and **diffrax** (gene-network ODEs).
 - **ruff** (lint + format), **pytest**, **MkDocs Material** + mkdocstrings.
 - **matplotlib** is optional behind the `viz` extra; importing `jax_morph.viz` must continue to

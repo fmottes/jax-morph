@@ -7,7 +7,7 @@ authors = [
     { name = "Ramya Deshpande", email = "rdeshpande@seas.harvard.edu" },
 ]
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
 keywords = [
     "active matter",
@@ -21,7 +21,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
@@ -103,9 +102,3 @@ quote-style = "single"
 testpaths = ["tests"]
 markers = ["acceptance: heavy full-pipeline double-gradient test; main-gated in CI"]
 addopts = '-ra -m "not acceptance"'
-
-[tool.uv]
-# soupsieve >= 4.0.0 (CVE-2026-126190/126191/126193) requires Python >= 3.11.5;
-# restrict lockfile resolution to >= 3.11.5 so uv.lock drops the vulnerable 2.10 fork
-# while keeping [project].requires-python at >=3.11.
-environments = ["python_full_version >= '3.11.5'"]
