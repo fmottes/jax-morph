@@ -157,7 +157,7 @@ def test_draw_1d_uses_physical_radii_and_one_explicit_spatial_limit():
 
 @pytest.mark.parametrize('resolution', range(4))
 def test_icosphere_geometry_has_the_documented_face_count_and_unit_radius(resolution):
-    vertices, faces = viz_plot._icosphere(resolution)
+    vertices, faces, _ = viz_plot._icosphere(resolution)
 
     assert faces.shape == (20 * 4**resolution, 3)
     assert np.allclose(np.linalg.norm(vertices, axis=1), 1.0)
@@ -860,3 +860,30 @@ def test_backend_import_error_names_the_visualization_extra(monkeypatch):
 
     with pytest.raises(ImportError, match=r'jax-morph\[viz\]'):
         viz_plot._require_matplotlib()
+
+
+def test_series_closes_replaced_slots_without_rescanning_history(monkeypatch):
+    alive = np.array([[1, 0, 0], [1, 1, 0], [0, 1, 1]], dtype=bool)
+    born = np.array([[0, 0, 0], [1, 0, 1], [0, 0, 1]])
+    original = np.where
+
+    def check_size(condition, *args):
+        assert condition.ndim <= 1
+        return original(condition, *args)
+
+    monkeypatch.setattr(np, 'where', check_size)
+    records, ids = _prepare.reconstruct_cell_series(alive, born)
+    assert ids == (0, 1, 2, 3, 4)
+    assert records == (
+        _prepare.CellSeries(0, 0, 0, 1),
+        _prepare.CellSeries(1, 0, 1, 2),
+        _prepare.CellSeries(3, 1, 1, 3),
+        _prepare.CellSeries(4, 2, 2, 3),
+    )
+
+
+def test_icosphere_lighting_is_cached_by_resolution():
+    _, faces, intensity = viz_plot._icosphere(1)
+    assert intensity.shape == (len(faces),)
+    assert np.all((intensity >= 0.3) & (intensity <= 1.0))
+    assert viz_plot._icosphere(1)[2] is intensity

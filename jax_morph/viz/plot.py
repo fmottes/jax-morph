@@ -166,10 +166,8 @@ def _add_categorical_legend(ax, handles, Patch) -> None:
         )
 
 
-def _shade_sphere_faces(triangles: np.ndarray, facecolors: np.ndarray) -> np.ndarray:
-    """Apply directional diffuse lighting to triangular sphere faces."""
-    if len(triangles) == 0:
-        return facecolors
+def _face_intensity(triangles: np.ndarray) -> np.ndarray:
+    """Compute directional lighting once for the unit sphere at this resolution."""
     normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     lengths = np.linalg.norm(normals, axis=1, keepdims=True)
     normals = np.divide(normals, lengths, out=np.zeros_like(normals), where=lengths > 0.0)
@@ -183,15 +181,12 @@ def _shade_sphere_faces(triangles: np.ndarray, facecolors: np.ndarray) -> np.nda
         ]
     )
     diffuse = np.clip(normals @ light, -1.0, 1.0)
-    intensity = 0.65 + 0.35 * diffuse
-    shaded = np.array(facecolors, copy=True)
-    shaded[:, :3] = np.clip(shaded[:, :3] * intensity[:, None], 0.0, 1.0)
-    return shaded
+    return 0.65 + 0.35 * diffuse
 
 
 @lru_cache(maxsize=4)
-def _icosphere(resolution: int) -> tuple[np.ndarray, np.ndarray]:
-    """Return a cached unit icosphere topology at one bounded subdivision level."""
+def _icosphere(resolution: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return cached unit sphere vertices, faces, and face intensities."""
     golden = (1.0 + np.sqrt(5.0)) / 2.0
     vertices = np.array(
         [
@@ -238,7 +233,7 @@ def _icosphere(resolution: int) -> tuple[np.ndarray, np.ndarray]:
     vertices /= np.linalg.norm(vertices, axis=1, keepdims=True)
     for _ in range(resolution):
         vertices, faces = _subdivide_icosphere(vertices, faces)
-    return vertices, faces
+    return vertices, faces, _face_intensity(vertices[faces])
 
 
 def _subdivide_icosphere(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -325,7 +320,7 @@ def _draw_3d_spheres(
     live = data.alive
     positions = data.position[live]
     radii = data.radius[live]
-    vertices, faces = _icosphere(resolution)
+    vertices, faces, intensity = _icosphere(resolution)
     if len(positions) == 0:
         triangles = np.empty((0, 3, 3))
     else:
@@ -348,7 +343,9 @@ def _draw_3d_spheres(
     else:
         cell_colors = rgba
     facecolors = np.repeat(cell_colors, len(faces), axis=0)
-    facecolors = _shade_sphere_faces(triangles, facecolors)
+    # Translation and positive uniform scaling preserve face normals.
+    lighting = np.where(radii[:, None] > 0, intensity, 0.65)
+    facecolors[:, :3] *= lighting.reshape(-1, 1)
     collection = Poly3DCollection(
         triangles,
         facecolors=facecolors,

@@ -449,46 +449,33 @@ def reconstruct_cell_series(
     """Reconstruct private cell-id storage intervals without exposing slots to callers."""
     alive = np.asarray(alive, dtype=bool)
     n_frames, capacity = alive.shape
-    frame_ids = np.full((n_frames, capacity), -1, dtype=int)
-    next_id = 0
     if born is not None:
         born = np.asarray(born)
         if born.shape != alive.shape:
             raise ValueError('History born must have shape (n_frames, capacity).')
-        slot_to_id: dict[int, int] = {}
-        for slot in np.flatnonzero(alive[0]):
-            slot_to_id[int(slot)] = next_id
-            frame_ids[0, slot] = next_id
-            next_id += 1
-        for frame in range(1, n_frames):
-            for slot in np.flatnonzero(born[frame] > 0.5):
-                slot_to_id[int(slot)] = next_id
-                next_id += 1
-            for slot in np.flatnonzero(alive[frame]):
-                slot = int(slot)
-                if slot not in slot_to_id:
-                    # A malformed lineage history can still be visualized as its observable runs.
-                    slot_to_id[slot] = next_id
-                    next_id += 1
-                frame_ids[frame, slot] = slot_to_id[slot]
-            for slot in tuple(slot_to_id):
-                if not alive[frame, slot]:
-                    del slot_to_id[slot]
-    else:
-        current = np.full(capacity, -1, dtype=int)
-        for frame in range(n_frames):
-            starts = alive[frame] & ((frame == 0) | ~alive[frame - 1])
-            for slot in np.flatnonzero(starts):
-                current[slot] = next_id
-                next_id += 1
-            frame_ids[frame, alive[frame]] = current[alive[frame]]
-            current[~alive[frame]] = -1
 
-    records = []
-    for cell_id in range(next_id):
-        frames, slots = np.where(frame_ids == cell_id)
-        if frames.size:
-            records.append(
-                CellSeries(cell_id, int(slots[0]), int(frames.min()), int(frames.max()) + 1)
-            )
-    return tuple(records), tuple(range(next_id))
+    current = np.full(capacity, -1, dtype=int)
+    starts = []
+    stops = []
+    no_births = np.zeros(capacity, dtype=bool)
+    for frame, live in enumerate(alive):
+        births = born[frame] > 0.5 if frame and born is not None else no_births
+        for slot in np.flatnonzero((current >= 0) & (~live | births)):
+            stops[current[slot]] = frame
+            current[slot] = -1
+
+        # Number recorded births first, even if they died before the frame was observed.
+        # Without a birth record, each new visible run starts a fresh identity.
+        inferred = live & (current < 0) & ~births
+        for slot in np.concatenate((np.flatnonzero(births), np.flatnonzero(inferred))):
+            if live[slot]:
+                current[slot] = len(starts)
+            starts.append((int(slot), frame))
+            stops.append(n_frames if live[slot] else frame)
+
+    records = tuple(
+        CellSeries(i, slot, start, stops[i])
+        for i, (slot, start) in enumerate(starts)
+        if start < stops[i]
+    )
+    return records, tuple(range(len(starts)))
