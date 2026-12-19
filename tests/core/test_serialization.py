@@ -14,6 +14,7 @@ import pytest
 
 import jax_morph as jxm
 from jax_morph.core import serialization as ser
+from jax_morph.physics import MechanicalRelaxation, Morse
 
 _CHECKPOINT_SPEC = jxm.StateFieldSpec('checkpoint_value', dtype=bool)
 
@@ -482,6 +483,81 @@ def test_model_signature_pins_equinox_auxiliary_layout():
     ]
 
 
+def test_relaxation_diagnostic_option_preserves_default_checkpoint_signature(tmp_path):
+    default = MechanicalRelaxation(Morse(epsilon=2.0), max_steps=250)
+    diagnostic = MechanicalRelaxation(Morse(), max_steps=250, record_force_residual=True)
+    signature, _, _ = ser._model_signature(default)
+    assert signature['tree']['auxiliary']['items'] == [
+        {'kind': 'equinox_missing'},
+        {'kind': 'int', 'value': 250},
+    ]
+
+    default_path = tmp_path / 'default.jxm'
+    ser.save_model(default_path, default)
+    assert ser.load_model(default_path, default).record_force_residual is False
+    with pytest.raises(ser.PersistenceError, match='model structure mismatch'):
+        ser.load_model(default_path, diagnostic)
+
+    diagnostic_path = tmp_path / 'diagnostic.jxm'
+    ser.save_model(diagnostic_path, diagnostic)
+    assert ser.load_model(diagnostic_path, diagnostic).record_force_residual is True
+
+
+class _TaggedRelaxation(MechanicalRelaxation):
+    label: str = eqx.field(static=True)
+
+    def __init__(self, potential, *, label, **options):
+        super().__init__(potential, **options)
+        self.label = label
+
+
+def test_relaxation_subclass_preserves_original_default_checkpoint_signature(tmp_path):
+    original = _TaggedRelaxation(Morse(epsilon=2.0), label='cluster', max_steps=250)
+    signature, _, _ = ser._model_signature(original)
+    assert signature['tree']['auxiliary']['items'] == [
+        {'kind': 'equinox_missing'},
+        {'kind': 'int', 'value': 250},
+        {'kind': 'string', 'value': 'cluster'},
+    ]
+
+    path = tmp_path / 'tagged.jxm'
+    ser.save_model(path, original)
+    template = _TaggedRelaxation(Morse(), label='cluster', max_steps=250)
+    restored = ser.load_model(path, template)
+    assert restored.potential.epsilon == 2.0
+    assert restored.record_force_residual is False
+
+    manifest, payload, _ = ser._model_manifest(original)
+    manifest['model_signature']['tree']['auxiliary']['items'].insert(
+        2, {'kind': 'bool', 'value': False}
+    )
+    legacy_path = tmp_path / 'tagged-explicit-opt-out.jxm'
+    ser._write_container(legacy_path, manifest, payload)
+    assert ser.load_model(legacy_path, template).potential.epsilon == 2.0
+
+    with pytest.raises(ser.PersistenceError, match='model structure mismatch'):
+        ser.load_model(path, _TaggedRelaxation(Morse(), label='other', max_steps=250))
+    with pytest.raises(ser.PersistenceError, match='model structure mismatch'):
+        ser.load_model(
+            path,
+            _TaggedRelaxation(Morse(), label='cluster', max_steps=250, record_force_residual=True),
+        )
+
+
+def test_relaxation_loads_checkpoints_saved_with_warnings_disabled(tmp_path):
+    model = jxm.Model([MechanicalRelaxation(Morse(epsilon=2.0), max_steps=250)])
+    manifest, payload, _ = ser._model_manifest(model)
+    step_node = manifest['model_signature']['tree']['children'][0]['children'][0]
+    step_node['auxiliary']['items'].append({'kind': 'bool', 'value': False})
+    path = tmp_path / 'legacy-no-warning.jxm'
+    ser._write_container(path, manifest, payload)
+
+    template = jxm.Model([MechanicalRelaxation(Morse(), max_steps=250)])
+    restored = ser.load_model(path, template).steps[0]
+    assert restored.potential.epsilon == 2.0
+    assert restored.record_force_residual is False
+
+
 def test_model_signature_distinguishes_declared_dtype_representation(tmp_path):
     path = tmp_path / 'model.jxm'
     ser.save_model(path, _checkpoint_model(jnp.asarray(1.0)))  # spec dtype is the literal bool
@@ -552,6 +628,16 @@ def test_periodic_like_space_outside_cache_saves_as_custom(tmp_path):
     with ser._read_container(path, expected_kind='state') as payload:
         assert payload.manifest['state']['space']['kind'] == 'custom'
     with pytest.raises(ser.PersistenceError, match='space='):
+        ser.load_state(path)
+
+
+def test_periodic_box_lengths_are_validated_on_load(tmp_path):
+    State = jxm.build_state_from_model(_StateRequirements())
+    state = State.init_cells(position=[[0.0, 0.0]], space=jxm.geometry.periodic(10.0))
+    path = tmp_path / 'periodic-box.jxm'
+    ser.save_state(path, state)
+    _rewrite_manifest(path, lambda manifest: manifest['state']['space'].update(box=0.0))
+    with pytest.raises(ser.PersistenceError, match='invalid saved space'):
         ser.load_state(path)
 
 
@@ -745,3 +831,68 @@ def test_strided_history_is_rejected(tmp_path, key):
     strided = jax.tree_util.tree_map(lambda leaf: leaf[::2], history)  # drops intermediate frames
     with pytest.raises(ValueError, match='increments'):
         ser.save_trajectory(tmp_path / 'strided.jxm', strided, 0.25)
+
+
+def test_payload_batches_transfers_and_checks_each_dtype_once_per_load(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    transfer = Mock(wraps=jax.device_get)
+    check = Mock(wraps=ser._check_jax_dtype)
+    monkeypatch.setattr(jax, 'device_get', transfer)
+    monkeypatch.setattr(ser, '_check_jax_dtype', check)
+    path = tmp_path / 'arrays.jxm'
+    leaves = (jnp.ones(2), jnp.zeros(3), jnp.arange(2))
+    ser.save_model(path, leaves)
+    assert transfer.call_count == 1
+    for count in (1, 2):
+        assert eqx.tree_equal(ser.load_model(path, leaves), leaves)
+        assert check.call_count == 2 * count
+
+
+def test_relaxation_solver_options_match_checkpoint_template(tmp_path):
+    path = tmp_path / 'solver.jxm'
+    options = jxm.physics.RelaxationOptions(cg_maxiter=40)
+    custom = MechanicalRelaxation(Morse(), solver_options=options)
+    ser.save_model(path, custom)
+    assert ser.load_model(path, custom).solver_options == options
+    with pytest.raises(ser.PersistenceError, match='model structure mismatch'):
+        ser.load_model(path, MechanicalRelaxation(Morse()))
+
+
+def test_relaxation_accepts_numpy_solver_scalars(tmp_path):
+    opts = jxm.physics.RelaxationOptions(alpha_start=np.int64(0), cg_maxiter=np.int32(15))
+    step = MechanicalRelaxation(
+        Morse(),
+        max_steps=np.int32(10),
+        f_tol=np.float64(0.002),
+        ridge=np.float32(0),
+        solver_options=opts,
+    )
+    assert type(step.max_steps) is type(opts.cg_maxiter) is int
+    assert type(step.f_tol) is type(step.ridge) is type(opts.alpha_start) is float
+    template = MechanicalRelaxation(
+        Morse(),
+        max_steps=10,
+        solver_options=jxm.physics.RelaxationOptions(alpha_start=0.0, cg_maxiter=15),
+    )
+    path = tmp_path / 'numpy.jxm'
+    ser.save_model(path, step)
+    assert ser.load_model(path, template).f_tol == 0.002
+
+
+def test_relaxation_integer_option_matches_float_template_and_legacy_file(tmp_path):
+    def step(alpha):
+        return MechanicalRelaxation(
+            Morse(), solver_options=jxm.physics.RelaxationOptions(alpha_start=alpha)
+        )
+
+    path = tmp_path / 'integer-option.jxm'
+    ser.save_model(path, step(0))
+    assert ser.load_model(path, step(0.0)).solver_options.alpha_start == 0.0
+    manifest, payload, _ = ser._model_manifest(step(0.0))
+    options = manifest['model_signature']['tree']['auxiliary']['items'][-1]
+    dict(options['fields'])['alpha_start'].update(kind='int', value=0)
+    ser._write_container(path, manifest, payload)
+    assert ser.load_model(path, step(0.0)).solver_options.alpha_start == 0.0
+    with pytest.raises(ser.PersistenceError, match='model structure mismatch'):
+        ser.load_model(path, step(0.5))

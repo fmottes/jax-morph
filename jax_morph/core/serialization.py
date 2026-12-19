@@ -46,6 +46,7 @@ FORMAT_NAME = 'jax-morph-artifact'
 FORMAT_VERSION = 1
 _MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 _MAX_LEAF_BYTES = 1 << 40
+_MECHANICAL_RELAXATION_TYPE = 'jax_morph.physics.mechanics.relaxation:MechanicalRelaxation'
 _NUMERIC_CATEGORIES = {
     'jax_array',
     'python_bool',
@@ -200,10 +201,12 @@ def _write_payload(file: BinaryIO, arrays: Sequence[np.ndarray]) -> None:
 def _read_payload(file: BinaryIO, entries: Sequence[object]) -> tuple[object, ...]:
     """Read and restore manifest-described leaves, requiring exact payload EOF."""
     restored: list[object] = []
+    checked_dtypes = set()
     for index, entry in enumerate(entries):
         category, shape, dtype = _validate_leaf_entry(entry, index=index)
-        if category == 'jax_array':
+        if category == 'jax_array' and dtype not in checked_dtypes:
             _check_jax_dtype(dtype, index=index)
+            checked_dtypes.add(dtype)
         try:
             array = np.load(file, allow_pickle=False)
         except (OSError, ValueError, EOFError) as error:
@@ -301,15 +304,8 @@ def _write_container(
 ) -> None:
     """Atomically write a validated header and ordered NPY payload leaves to ``path``."""
     _validate_common_manifest(manifest, expected_kind=str(manifest.get('kind')))
-    prepared = []
-    descriptors = []
-    for leaf in leaves:
-        descriptors.append(_leaf_entry(leaf))
-        if isinstance(leaf, jax.Array):
-            leaf.block_until_ready()
-            prepared.append(np.asarray(jax.device_get(leaf)))
-        else:
-            prepared.append(np.asarray(leaf))
+    descriptors = [_leaf_entry(leaf) for leaf in leaves]
+    prepared = [np.asarray(leaf) for leaf in jax.device_get(leaves)]
     payload_entries = manifest.get('payload')
     if payload_entries is not None:
         if not isinstance(payload_entries, list) or len(payload_entries) != len(prepared):
@@ -495,6 +491,24 @@ def _encode_static(value: object, *, path: str) -> dict[str, object]:
     )
 
 
+def _relaxation_flag_slot(node_type, static_fields):
+    """Locate the diagnostic flag in a trusted MechanicalRelaxation type's auxiliary tuple."""
+    is_relaxation = any(
+        f'{base.__module__}:{base.__qualname__}' == _MECHANICAL_RELAXATION_TYPE
+        for base in getattr(node_type, '__mro__', ())
+    )
+    if is_relaxation:
+        return next(
+            (
+                i
+                for i, field in enumerate(static_fields, start=1)
+                if field.name == 'record_force_residual'
+            ),
+            None,
+        )
+    return None
+
+
 def _encode_tree_auxiliary(auxiliary: object, node_type: object) -> dict[str, object]:
     """Encode a node's PyTree auxiliary data with dataclass field names in diagnostics."""
     node_name = _qualified_name(node_type, path='PyTree node')
@@ -504,13 +518,25 @@ def _encode_tree_auxiliary(auxiliary: object, node_type: object) -> dict[str, ob
         # Equinox encodes module auxiliary data as (wrapper-fields slot, *static field values).
         # A focused test pins this layout so an upstream representation change fails explicitly.
         if len(auxiliary) == len(static_fields) + 1:
+            flag_slot = _relaxation_flag_slot(node_type, static_fields)
             return {
                 'kind': 'tuple',
                 'items': [
                     _encode_static(auxiliary[0], path=f'{node_name}.wrapper_fields'),
                     *[
                         _encode_static(value, path=f'{node_name}.{field.name}')
-                        for field, value in zip(static_fields, auxiliary[1:], strict=True)
+                        for index, (field, value) in enumerate(
+                            zip(static_fields, auxiliary[1:], strict=True), start=1
+                        )
+                        # Keep default relaxation signatures compatible with older checkpoints.
+                        if not (
+                            (index == flag_slot and value is False)
+                            or (
+                                flag_slot is not None
+                                and field.name == 'solver_options'
+                                and value == field.default
+                            )
+                        )
                     ],
                 ],
             }
@@ -560,15 +586,89 @@ def _model_signature(
     return {'tree': _tree_signature(treedef), 'leaves': entries}, tuple(payload), treedef
 
 
-def _first_difference(saved: object, current: object, path: str = 'root') -> str | None:
+def _relaxation_flag_slots(treedef):
+    """Find legacy diagnostic slots from the live template, never from imports in the artifact."""
+    slots = {}
+    nodes = [treedef]
+    while nodes:
+        node = nodes.pop()
+        data = node.node_data()
+        if data is None:
+            continue
+        node_type, _ = data
+        if is_dataclass(node_type):
+            static_fields = [
+                field for field in fields(node_type) if field.metadata.get('static', False)
+            ]
+            slot = _relaxation_flag_slot(node_type, static_fields)
+            if slot is not None:
+                slots[_qualified_name(node_type, path='PyTree node')] = slot
+        nodes.extend(node.children())
+    return slots
+
+
+def _without_legacy_relaxation_flag(node: dict, current: dict, slot: int) -> dict:
+    """Map the old explicit false flag to the default callback-free signature."""
+    auxiliary = node.get('auxiliary')
+    current_auxiliary = current.get('auxiliary')
+    if not isinstance(auxiliary, dict) or not isinstance(current_auxiliary, dict):
+        return node
+    items = auxiliary.get('items')
+    current_items = current_auxiliary.get('items')
+    if (
+        auxiliary.get('kind') != 'tuple'
+        or not isinstance(items, list)
+        or not isinstance(current_items, list)
+        or len(items) != len(current_items) + 1
+        or slot >= len(items)
+    ):
+        return node
+    flag = items[slot]
+    if flag == {'kind': 'bool', 'value': False} and flag['value'] is False:
+        return {**node, 'auxiliary': {**auxiliary, 'items': items[:slot] + items[slot + 1 :]}}
+    return node
+
+
+def _normalize_legacy_solver_options(saved, current):
+    """Accept integer spellings of real solver options only when the template value matches."""
+    entries = saved.get('fields')
+    if not isinstance(entries, list) or len(entries) != len(current['fields']):
+        return saved
+    normalized = []
+    for entry, (name, expected) in zip(entries, current['fields'], strict=True):
+        if (
+            expected['kind'] == 'float'
+            and entry == [name, {'kind': 'int', 'value': expected['value']}]
+            and type(entry[1]['value']) is int
+        ):
+            entry = [name, expected]
+        normalized.append(entry)
+    return {**saved, 'fields': normalized}
+
+
+def _first_difference(
+    saved: object, current: object, path: str = 'root', *, legacy_slots=None
+) -> str | None:
     """Return the first structural difference between canonical JSON-compatible values."""
     if type(saved) is not type(current):
         return f'{path}: saved {saved!r}, template {current!r}'
     if isinstance(saved, dict):
+        node_type = saved.get('type')
+        if legacy_slots and isinstance(node_type, str) and node_type == current.get('type'):
+            slot = legacy_slots.get(node_type)
+            if slot is not None:
+                saved = _without_legacy_relaxation_flag(saved, current, slot)
+            elif (
+                node_type == 'jax_morph.physics.mechanics.relaxation:RelaxationOptions'
+                and current.get('kind') == 'dataclass'
+            ):
+                saved = _normalize_legacy_solver_options(saved, current)
         for key in sorted(set(saved) | set(current), key=str):
             if key not in saved or key not in current:
                 return f'{path}.{key}: key is missing from one signature'
-            difference = _first_difference(saved[key], current[key], f'{path}.{key}')
+            difference = _first_difference(
+                saved[key], current[key], f'{path}.{key}', legacy_slots=legacy_slots
+            )
             if difference is not None:
                 return difference
         return None
@@ -576,7 +676,9 @@ def _first_difference(saved: object, current: object, path: str = 'root') -> str
         if len(saved) != len(current):
             return f'{path}: saved length {len(saved)}, template length {len(current)}'
         for index, (left, right) in enumerate(zip(saved, current, strict=True)):
-            difference = _first_difference(left, right, f'{path}[{index}]')
+            difference = _first_difference(
+                left, right, f'{path}[{index}]', legacy_slots=legacy_slots
+            )
             if difference is not None:
                 return difference
         return None
@@ -662,6 +764,12 @@ def load_model(path: str | os.PathLike[str], like: object) -> object:
             )
         current_signature, _, treedef = _model_signature(like)
         difference = _first_difference(saved_signature, current_signature, 'model_signature')
+        if difference is not None:
+            slots = _relaxation_flag_slots(treedef)
+            if slots:
+                difference = _first_difference(
+                    saved_signature, current_signature, 'model_signature', legacy_slots=slots
+                )
         if difference is not None:
             raise PersistenceError(f'model structure mismatch: {difference}')
         leaves = _read_payload(container, saved_entries)
