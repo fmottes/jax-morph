@@ -8,7 +8,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 
-from ..core.state import StateFieldSpec
+from ..core.ad_utils import _live_operands, safe_norm
+from ..core.state import ALIVE, StateFieldSpec, merge_specs
 from ..core.step import SimulationStep, StepType
 
 __all__ = [
@@ -35,12 +36,27 @@ def _rescaled_sigmoid(x):
     return 0.5 + 0.5 * ratio
 
 
-def _positive_from_log(log_value):
-    """Exponentiate a log-parameter within its dtype's finite positive range."""
+def _clipped_log(log_value, *, reciprocal=False):
+    """Bound log-parameters with headroom for exponentiation at the dtype limits."""
+    log_value = log_value.astype(jnp.result_type(log_value, 1.0))
     info = jnp.finfo(log_value.dtype)
-    min_log = math.log(float(info.tiny))
+    # Rounding log(tiny) can put exp below the normal range, where it may flush to zero.
+    min_log = math.log(float(info.tiny)) + math.log(4.0)
     max_log = math.log(float(info.max)) - math.log(4.0)
-    return jnp.exp(jnp.clip(log_value, min_log, max_log))
+    if reciprocal:
+        log_value = -log_value
+        max_log = min(max_log, -min_log)
+    return jnp.clip(log_value, min_log, max_log)
+
+
+def _log_occupancy(values, log_threshold):
+    """Evaluate log(1 + x / K) without differentiating a division by tiny K."""
+    x = jnp.maximum(values[:, None, :], 0.0)
+    log_k = _clipped_log(jnp.asarray(log_threshold))
+    # Preserve the slope at zero. For large x use log space to avoid overflowing x / K.
+    small = jnp.log1p(jnp.where(x <= 1, x, 0.0) * jnp.exp(-log_k))
+    large = jax.nn.softplus(jnp.log(jnp.where(x > 1, x, 1.0)) - log_k)
+    return jnp.where(x <= 1, small, large)
 
 
 class ODEController(SimulationStep):
@@ -140,8 +156,8 @@ class ODEController(SimulationStep):
         return f'{self.tag}_hidden'
 
     def state_reads(self):
-        """Return the driver fields read by the controller."""
-        return self.input_specs
+        """Return the liveness mask, drivers and initial values of the evolving fields."""
+        return tuple(merge_specs((ALIVE,), self.input_specs, self.state_writes()).values())
 
     def state_writes(self):
         """Return output fields and, when present, the heritable latent state field."""
@@ -154,14 +170,16 @@ class ODEController(SimulationStep):
         """Flatten and concatenate named per-cell state fields in declaration order."""
         if not specs:
             return jnp.zeros((state.n_cells, 0), dtype=state.position.dtype)
+        fields = (state[spec.name] for spec in specs)
         return jnp.concatenate(
-            [state[spec.name].reshape(state.n_cells, -1) for spec in specs], axis=1
+            [field.reshape(state.n_cells, math.prod(field.shape[1:])) for field in fields], axis=1
         )
 
     def __call__(self, state, *, dt, key):
         """Integrate over ``dt`` and return a sparse state delta.
 
         The random key is accepted for the common simulation-step interface but is unused.
+        Only alive cells contribute to the vector field and adaptive error estimate.
 
         Args:
             state: Input state containing all input, output, and optional hidden fields.
@@ -173,22 +191,52 @@ class ODEController(SimulationStep):
         """
         del key
         n = state.n_cells
+        alive = state.alive[:, None]
         inputs = self._pack(state, self.input_specs)
         outputs = self._pack(state, self.output_specs)
         hidden = state[self._hidden] if self.hidden_size else jnp.zeros((n, 0), dtype=outputs.dtype)
         y0 = jnp.concatenate([hidden, outputs], axis=1)
-        term = diffrax.ODETerm(lambda t, y, args: self.vector_field(t, y, inputs))
-        solution = diffrax.diffeqsolve(
-            term,
-            diffrax.Dopri5(),
-            t0=0.0,
-            t1=dt,
-            dt0=dt,
-            y0=y0,
-            stepsize_controller=diffrax.PIDController(rtol=1e-4, atol=1e-6),
-            saveat=diffrax.SaveAt(t1=True),
-        )
-        delta = solution.ys[-1] - y0
+        live_count = jnp.sum(state.alive)
+        has_live = live_count > 0
+        live_components = jnp.maximum(live_count * y0.shape[1], 1)
+
+        def live_rms_norm(error):
+            error = jnp.where(alive, error, 0.0)
+            return safe_norm(error, axis=None) / jnp.sqrt(live_components.astype(error.dtype))
+
+        def integrate():
+            first_live = jnp.argmax(state.alive)
+            safe_inputs = jnp.where(alive, inputs, inputs[first_live])
+            initial = jnp.where(has_live, jnp.where(alive, y0, y0[first_live]), 0.0)
+
+            def vector_field(t, y, args):
+                # Each inactive row uses a live row's current stage values. Masking only the
+                # result would still differentiate singular operations on the inactive rows.
+                safe_y = jnp.where(alive, y, y[first_live])
+                arrays, static = eqx.partition((self, t, safe_y, safe_inputs), eqx.is_array)
+                any_live, arrays = _live_operands(has_live, arrays)
+
+                def evaluate(arrays):
+                    controller, time, evolving, drivers = eqx.combine(arrays, static)
+                    return diffrax.ODETerm(controller.vector_field).vf(time, evolving, drivers)
+
+                derivative = jax.lax.cond(any_live, evaluate, lambda _: jnp.zeros_like(y), arrays)
+                return jnp.where(alive, derivative, 0.0)
+
+            duration = jnp.where(has_live, dt, 0)
+            solution = diffrax.diffeqsolve(
+                diffrax.ODETerm(vector_field),
+                diffrax.Dopri5(),
+                t0=0.0,
+                t1=duration,
+                dt0=duration,
+                y0=initial,
+                stepsize_controller=diffrax.PIDController(rtol=1e-4, atol=1e-6, norm=live_rms_norm),
+                saveat=diffrax.SaveAt(t1=True),
+            )
+            return solution.ys[-1] - initial
+
+        delta = integrate() if n else y0
         deltas = {self._hidden: delta[:, : self.hidden_size]} if self.hidden_size else {}
         index = self.hidden_size
         for spec in self.output_specs:
@@ -458,18 +506,12 @@ class GeneNetworkMWC(ODEController):
             Batched gene concentration derivatives.
         """
         del t
-        genes = jnp.maximum(evolving, 0.0)
-        drivers = jnp.maximum(inputs, 0.0)
-        K_gene = _positive_from_log(jnp.asarray(self.log_K_gene))
-        K_in = _positive_from_log(jnp.asarray(self.log_K_in))
-        # A tiny threshold (log_K at its clip) makes the ratio overflow to +inf; clamping it keeps the
-        # occupancy finite, so a mixed-sign interaction row cannot form (+inf) + (-inf) = NaN.
-        max_ratio = jnp.finfo(genes.dtype).max
-        gene_occupancy = jnp.log1p(jnp.minimum(genes[:, None, :] / K_gene, max_ratio))
-        input_occupancy = jnp.log1p(jnp.minimum(drivers[:, None, :] / K_in, max_ratio))
+        gene_occupancy = _log_occupancy(evolving, self.log_K_gene)
+        input_occupancy = _log_occupancy(inputs, self.log_K_in)
         gene_drive = jnp.sum(jnp.asarray(self.H_gene) * gene_occupancy, axis=-1)
         input_drive = jnp.sum(jnp.asarray(self.H_in) * input_occupancy, axis=-1)
-        rho = _positive_from_log(jnp.asarray(self.log_rho))
-        tau = _positive_from_log(jnp.asarray(self.log_tau))
+        rho = jnp.exp(_clipped_log(jnp.asarray(self.log_rho)))
+        # Differentiating a division by a tiny lifetime can overflow even when its value is finite.
+        inv_tau = jnp.exp(_clipped_log(jnp.asarray(self.log_tau), reciprocal=True))
         production = rho * jax.nn.sigmoid(gene_drive + input_drive + jnp.asarray(self.F0))
-        return production - evolving / tau
+        return production - evolving * inv_tau

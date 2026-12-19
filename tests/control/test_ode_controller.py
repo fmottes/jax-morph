@@ -111,6 +111,17 @@ def test_neural_ode_make_mlp_and_size_validation(key):
         NeuralODE(_IN, _OUT, hidden_size=5, mlp=mlp)  # mlp sized for hidden_size=2, not 5
 
 
+@pytest.mark.parametrize('x64', [False, True])
+def test_mwc_integer_log_parameters_stay_static(x64):
+    with jax.enable_x64(x64):
+        gn = GeneNetworkMWC(_IN, _OUT, log_rho=[0], log_tau=[0], log_K_gene=[[0]], log_K_in=[[0]])
+        values = jnp.ones((1, 1))
+        derivative = eqx.filter_jit(gn.vector_field)(0.0, values, values)
+        np.testing.assert_allclose(derivative, [[-0.5]])
+        assert derivative.dtype == values.dtype
+        assert isinstance(gn.log_rho, list)
+
+
 def test_gene_network_mwc_delta_shapes_and_finite(key):
     drivers = (StateFieldSpec('maternal', shape=(3,)),)
     genes = (StateFieldSpec('gap', shape=(2,)),)
@@ -151,6 +162,29 @@ def test_gene_network_mwc_log_parameters_remain_finite_at_dtype_limits():
     assert np.all(np.isfinite(np.asarray(derivative)))
 
 
+@pytest.mark.parametrize('log_tau', [-1000.0, -80.0])
+def test_gene_network_mwc_float32_tiny_lifetime_keeps_finite_values_and_gradients(log_tau):
+    with jax.enable_x64(False):
+        genes = (StateFieldSpec('gap', shape=(1,)),)
+        evolving = jnp.array([[0.0], [1.0], [8.0]])
+        inputs = jnp.zeros((3, 0))
+
+        def evaluate(lifetime):
+            gn = GeneNetworkMWC((), genes, log_tau=lifetime)
+            derivative = gn.vector_field(0.0, evolving, inputs)
+            return derivative.sum(), derivative
+
+        evaluate_with_grad = eqx.filter_jit(jax.value_and_grad(evaluate, has_aux=True))
+        (_, derivative), gradient = evaluate_with_grad(jnp.array([log_tau]))
+
+    assert derivative.dtype == jnp.float32
+    assert np.all(np.isfinite(np.asarray(derivative)))
+    assert float(derivative[0, 0]) == 0.5
+    assert float(derivative[1, 0]) < 0.0
+    expected_grad = 0.0 if log_tau == -1000.0 else 9.0 * np.exp(-log_tau)
+    np.testing.assert_allclose(gradient, [expected_grad], rtol=1e-6)
+
+
 def test_gene_network_mwc_finite_with_tiny_thresholds_and_large_genes():
     # tiny thresholds (K -> dtype min) with large genes overflow g/K to +inf; a mixed-sign
     # interaction row then risks (+inf) + (-inf) = NaN in the occupancy sum. The clamped ratio must
@@ -177,6 +211,95 @@ def test_controller_composes_in_model_and_masks_dead_cells(key):
     assert np.all(np.isfinite(np.asarray(out.growth_rate)))
     assert not np.isclose(float(out.growth_rate[0]), float(s.growth_rate[0]))  # alive cell updated
     assert float(out.growth_rate[2]) == float(s.growth_rate[2])  # dead cell masked (unchanged)
+
+
+def test_controller_adaptive_solve_depends_only_on_live_cells():
+    class DecayController(ODEController):
+        def vector_field(self, t, evolving, inputs):
+            return -inputs * evolving
+
+    inputs = (StateFieldSpec('decay'),)
+    outputs = (StateFieldSpec('level'),)
+    model = jxm.Model([DecayController(inputs, outputs, hidden_size=0, tag='decay')])
+    state_type = build_state_from_model(model)
+    compact = state_type.init_empty(capacity=1, n_space_dim=1, n_types=1)
+    compact = compact.update(
+        alive=jnp.array([True]), level=jnp.array([1.0]), decay=jnp.array([5.0])
+    )
+    padded = state_type.init_empty(capacity=3, n_space_dim=1, n_types=1)
+    padded = padded.update(
+        alive=jnp.array([True, False, False]),
+        level=jnp.array([1.0, 2.0, 3.0]),
+        decay=jnp.array([5.0, 1e6, 1e6]),
+    )
+
+    compact_out = jxm.simulate(model, compact, n_steps=1, dt=1.0)
+    padded_out = jxm.simulate(model, padded, n_steps=1, dt=1.0)
+
+    np.testing.assert_allclose(compact_out.level, [np.exp(-5.0)], rtol=5e-4)
+    np.testing.assert_allclose(padded_out.level[:1], compact_out.level, rtol=1e-10)
+    np.testing.assert_array_equal(padded_out.level[1:], padded.level[1:])
+
+
+@pytest.mark.parametrize('mode', ['single', 'summed_batch', 'per_trajectory', 'nested_batch'])
+@pytest.mark.parametrize('validate_domain', [False, True])
+def test_controller_dead_slots_do_not_poison_live_gradients(mode, validate_domain):
+    class PositiveDomainController(ODEController):
+        rate: jax.Array
+
+        def __init__(self, rate):
+            self.rate = rate
+            super().__init__(
+                (StateFieldSpec('scale'),),
+                (StateFieldSpec('level'),),
+                hidden_size=0,
+                tag='positive',
+            )
+
+        def vector_field(self, t, evolving, inputs):
+            if validate_domain:
+                evolving = eqx.error_if(
+                    evolving, jnp.any(evolving <= 0), 'positive levels required'
+                )
+            return -self.rate / (evolving * inputs)
+
+    rate = jnp.array(1.0)
+    model = jxm.Model([PositiveDomainController(rate)])
+    empty = build_state_from_model(model).init_empty(capacity=3, n_space_dim=1, n_types=1)
+    padded = empty.update(
+        alive=jnp.array([False, True, False]),
+        level=jnp.array([0.0, 2.0, 3.0]),
+        scale=jnp.array([0.0, 1.0, 0.0]),
+    )
+    batch = jax.tree.map(lambda a, b: jnp.stack((a, b)), padded, empty)
+    dt = 0.1
+
+    def rollout(parameter, start):
+        model = jxm.Model([PositiveDomainController(parameter)])
+        return jxm.simulate(model, start, n_steps=1, dt=dt).level[1]
+
+    expected = np.sqrt(4.0 - 2.0 * dt)
+    if mode in ('per_trajectory', 'nested_batch'):
+        evaluate = jax.vmap(jax.value_and_grad(rollout), in_axes=(None, 0))
+        expected_values, expected_gradients = [expected, 0.0], [-dt / expected, 0.0]
+        if mode == 'nested_batch':
+            batch = jax.tree.map(lambda s, b: jnp.stack((jnp.stack((s, s)), b)), empty, batch)
+            evaluate = jax.vmap(evaluate, in_axes=(None, 0))
+            expected_values = [[0.0, 0.0], expected_values]
+            expected_gradients = [[0.0, 0.0], expected_gradients]
+        value, gradient = eqx.filter_jit(evaluate)(rate, batch)
+        np.testing.assert_allclose(value, expected_values, rtol=1e-7)
+        np.testing.assert_allclose(gradient, expected_gradients, rtol=1e-6)
+    else:
+
+        def live_level(parameter):
+            if mode == 'summed_batch':
+                return jax.vmap(rollout, in_axes=(None, 0))(parameter, batch).sum()
+            return rollout(parameter, padded)
+
+        value, gradient = eqx.filter_jit(jax.value_and_grad(live_level))(rate)
+        np.testing.assert_allclose(value, expected, rtol=1e-7)
+        np.testing.assert_allclose(gradient, -dt / expected, rtol=1e-6)
 
 
 def test_controller_multi_output_and_scalar_field_split(key):
