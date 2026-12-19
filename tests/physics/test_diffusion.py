@@ -219,3 +219,70 @@ def test_custom_source_and_field_names():
     kappa = np.sqrt(k / D)
     expected = np.exp(-kappa * (r - a)) / (4 * np.pi * D * r * (1 + kappa * a))
     assert np.isclose(float(out['temperature'][1, 0]), expected, rtol=1e-6)
+
+
+@pytest.mark.parametrize('dim', [1, 2, 3])
+def test_shared_kernel_matches_per_species_values_and_gradients(dim):
+    import equinox as eqx
+
+    step = FreeScreenedDiffusion(n_space_dim=dim, n_field_species=3)
+    s = _seed(step, capacity=3, n_space_dim=dim)
+    s = s.update(
+        alive=jnp.array([True, True, False]),
+        radius=jnp.array([0.2, 0.4, 0.0]),
+        position=s.position.at[1, 0].set(1.5),
+        secretion_rate=jnp.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [jnp.inf] * 3]),
+    )
+
+    def evaluate(coeffs, shared):
+        d, k = coeffs if shared else jnp.broadcast_to(coeffs[:, None], (2, 3))
+        model = FreeScreenedDiffusion(
+            n_space_dim=dim, n_field_species=3, diffusion=d, degradation=k
+        )
+        field = model(s, dt=1.0, key=None).chemical
+        return field.sum(), field
+
+    run = eqx.filter_jit(eqx.filter_value_and_grad(evaluate, has_aux=True))
+    params = jnp.array([2.0, 0.5])
+    (_, actual), grad = run(params, True)
+    (_, expected), ref_grad = run(params, False)
+    assert np.isfinite(actual).all() and np.isfinite(grad).all()
+    np.testing.assert_allclose(actual, expected, rtol=1e-6)
+    np.testing.assert_allclose(grad, ref_grad, rtol=1e-6)
+
+
+@pytest.mark.parametrize('shape', [(2,), (2, 1), (2, 3), (1, 2)])
+def test_diffusion_checks_source_shape_before_masking(shape):
+    step = FreeScreenedDiffusion(n_space_dim=2, n_field_species=2, source_name='source')
+    s = _seed(step, capacity=2, n_space_dim=2).set('source', jnp.ones(shape))
+    with pytest.raises(ValueError, match=r'source.*\(2, 2\)'):
+        step(s, dt=1.0, key=None)
+
+
+@pytest.mark.parametrize('species', [1, 2])
+def test_unscreened_3d_gradients(species):
+    import equinox as eqx
+
+    def concentration(params):
+        d, k, radius, distance, rate = params
+        step = FreeScreenedDiffusion(
+            n_space_dim=3, n_field_species=species, diffusion=d, degradation=k
+        )
+        s = _seed(step, capacity=2, n_space_dim=3)
+        s = s.update(
+            position=s.position.at[1, 0].set(distance),
+            radius=s.radius.at[:].set(radius),
+            alive=jnp.ones(2, bool),
+            secretion_rate=s.secretion_rate.at[0, :].set(rate),
+        )
+        return step(s, dt=1.0, key=None).chemical.sum()
+
+    params = jnp.array([2.0, 0.0, 0.5, 2.0, 3.0])
+    value, grad = eqx.filter_jit(eqx.filter_value_and_grad(concentration))(params)
+    scale = species / (4 * np.pi * 2.0)
+    expected = scale * 3 * (1 / 0.5 + 1 / 2.0)
+    rtol = 8 * np.finfo(params.dtype).eps
+    np.testing.assert_allclose(value, expected, rtol=rtol)
+    np.testing.assert_allclose(
+        grad, [-expected / 2, 0.0, -scale * 3 / 0.5**2, -scale * 3 / 2**2, expected / 3], rtol=rtol
+    )

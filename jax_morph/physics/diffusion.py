@@ -12,15 +12,15 @@ import jax.scipy.special as jsp
 
 from ..core.ad_utils import safe_norm
 from ..core.geometry import pairwise_displacements
-from ..core.state import StateFieldSpec
+from ..core.state import ALIVE, POSITION, RADIUS, StateFieldSpec
 from ..core.step import SimulationStep, StepType
 
 __all__ = ['FreeScreenedDiffusion']
 
 
-def _k0(x):
-    """Modified Bessel K0 (Abramowitz and Stegun 9.8.5 / 9.8.6); differentiable, finite for x > 0."""
-    xs = jnp.minimum(x, 2.0)
+def _k0e(x):
+    """Scaled exp(x) K0(x) (Abramowitz and Stegun 9.8.5 / 9.8.6); differentiable, finite for x > 0."""
+    xs = jnp.where(x <= 2.0, x, 2.0)  # Full derivative on the selected branch at 2.
     y = (xs / 2.0) ** 2
     k_small = -jnp.log(xs / 2.0) * jsp.i0(xs) + (
         -0.57721566
@@ -34,7 +34,7 @@ def _k0(x):
     xl = jnp.maximum(x, 2.0)
     z = 2.0 / xl
     k_large = (
-        jnp.exp(-xl)
+        1.0
         / jnp.sqrt(xl)
         * (
             1.25331414
@@ -49,14 +49,14 @@ def _k0(x):
             )
         )
     )
-    return jnp.where(x <= 2.0, k_small, k_large)
+    return jnp.where(x <= 2.0, jnp.exp(xs) * k_small, k_large)
 
 
-def _k1(x):
-    """Modified Bessel K1 (Abramowitz and Stegun 9.8.7 / 9.8.8); differentiable, finite for x > 0."""
-    xs = jnp.minimum(x, 2.0)
+def _x_k1e(x):
+    """Scaled x exp(x) K1(x) (Abramowitz and Stegun 9.8.7 / 9.8.8); differentiable, finite for x > 0."""
+    xs = jnp.where(x <= 2.0, x, 2.0)  # Full derivative on the selected branch at 2.
     y = (xs / 2.0) ** 2
-    k1_small = jnp.log(xs / 2.0) * jsp.i1(xs) + (1.0 / xs) * (
+    k1_small = xs * jnp.log(xs / 2.0) * jsp.i1(xs) + (
         1.0
         + y
         * (
@@ -70,23 +70,19 @@ def _k1(x):
     )
     xl = jnp.maximum(x, 2.0)
     z = 2.0 / xl
-    k1_large = (
-        jnp.exp(-xl)
-        / jnp.sqrt(xl)
+    k1_large = jnp.sqrt(xl) * (
+        1.25331414
+        + z
         * (
-            1.25331414
+            0.23498619
             + z
             * (
-                0.23498619
-                + z
-                * (
-                    -0.03655620
-                    + z * (0.01504268 + z * (-0.00780353 + z * (0.00325614 + z * -0.00068245)))
-                )
+                -0.03655620
+                + z * (0.01504268 + z * (-0.00780353 + z * (0.00325614 + z * -0.00068245)))
             )
         )
     )
-    return jnp.where(x <= 2.0, k1_small, k1_large)
+    return jnp.where(x <= 2.0, jnp.exp(xs) * k1_small, k1_large)
 
 
 class FreeScreenedDiffusion(SimulationStep):
@@ -112,7 +108,9 @@ class FreeScreenedDiffusion(SimulationStep):
 
     ``diffusion`` and ``degradation`` are shared scalars or per-species arrays of shape
     ``(n_field_species,)``. Screening (``degradation > 0``) is required in 1-D and 2-D, where the
-    unscreened field is unbounded; 3-D admits ``degradation = 0``.
+    unscreened field is unbounded. In 3-D, ``degradation = 0`` selects the unscreened solution.
+    Its derivative with respect to degradation is singular at zero, so autodiff returns zero
+    for that parameter at the boundary. Use a positive initial value to optimize degradation.
 
     Attributes:
         n_field_species: Static number of chemical species; source and field arrays have shape
@@ -180,13 +178,23 @@ class FreeScreenedDiffusion(SimulationStep):
         self.diffusion = diffusion
         self.degradation = degradation
 
+    @property
+    def source_spec(self) -> StateFieldSpec:
+        """Per-cell source rates in species order."""
+        return StateFieldSpec(self.source_name, shape=(self.n_field_species,))
+
+    @property
+    def field_spec(self) -> StateFieldSpec:
+        """Per-cell concentrations recomputed at each solve."""
+        return StateFieldSpec(self.field_name, shape=(self.n_field_species,), heritable=False)
+
     def state_reads(self):
-        """Reads each cell's per-species source rate (the ``source_name`` field)."""
-        return (StateFieldSpec(self.source_name, shape=(self.n_field_species,)),)
+        """Read source rates, positions, radii and the live-cell mask."""
+        return (self.source_spec, POSITION, RADIUS, ALIVE)
 
     def state_writes(self):
         """Writes the per-cell field (``field_name``, recomputed each macro-step, not heritable)."""
-        return (StateFieldSpec(self.field_name, shape=(self.n_field_species,), heritable=False),)
+        return (self.field_spec,)
 
     def _kernel(self, r, a, kappa, D):
         """Screened Green's function of a finite source of radius ``a``, clamped to its surface.
@@ -194,7 +202,7 @@ class FreeScreenedDiffusion(SimulationStep):
         Clamp the receiver distance to the source surface (``r_eff = max(r, a)``) so the near / self
         field takes the physical on-surface value. Dead cells carry radius ``a = 0``, which makes the
         self / near field singular (``1 / r_eff`` in 3-D, ``K1(0)`` in 2-D); floor ``a`` so the kernel
-        stays finite there. Those entries are zeroed by the ``alive`` source mask in ``__call__``, and
+        stays finite there. Dead source rates are zeroed in ``__call__``, and
         the floor keeps the singularity from becoming ``inf * 0 -> NaN`` under ``jax_debug_nans``. The
         1-D segment kernel has no geometric singularity (it is finite even at ``a = 0``).
 
@@ -224,7 +232,9 @@ class FreeScreenedDiffusion(SimulationStep):
             return jnp.exp(-kappa * (r_eff - a)) / (4.0 * jnp.pi * D * r_eff * (1.0 + kappa * a))
         # 2-D finite disk
         kappa = jnp.maximum(kappa, 1e-12)
-        return _k0(kappa * r_eff) / (2.0 * jnp.pi * D * a * kappa * _k1(kappa * a))
+        # Cancel the shared exponential decay before either Bessel function underflows.
+        decay = jnp.exp(-kappa * (r_eff - a))
+        return decay * _k0e(kappa * r_eff) / (2.0 * jnp.pi * D * _x_k1e(kappa * a))
 
     def __call__(self, state, *, dt, key):
         """Set the output field to the superposed steady-state screened-diffusion field.
@@ -239,7 +249,7 @@ class FreeScreenedDiffusion(SimulationStep):
             State with ``field_name`` set to an array of shape ``(capacity, n_field_species)``.
 
         Raises:
-            ValueError: If the state's spatial dimension differs from ``n_space_dim``.
+            ValueError: If the spatial dimension or source field shape differs from the configuration.
         """
         if state.position.shape[1] != self.n_space_dim:
             raise ValueError(
@@ -247,18 +257,30 @@ class FreeScreenedDiffusion(SimulationStep):
                 f'segment/disk/sphere kernel) but the state has spatial dimension '
                 f'{state.position.shape[1]}; they must match.'
             )
+        sources = state[self.source_name]
+        expected = (state.n_cells, self.n_field_species)
+        if sources.shape != expected:
+            raise ValueError(f'{self.source_name} must have shape {expected}, got {sources.shape}')
         disp = pairwise_displacements(state.position, state.displacement)
         r = safe_norm(disp, axis=-1)  # (N, N) center-to-center distances
         a = state.radius[None, :]  # (1, N) SOURCE radii (broadcast over the receiver rows i)
-        alive_f = state.alive.astype(r.dtype)
-        D = jnp.broadcast_to(jnp.asarray(self.diffusion, float), (self.n_field_species,))
-        K = jnp.broadcast_to(jnp.asarray(self.degradation, float), (self.n_field_species,))
-        S = state[self.source_name]
+        D = jnp.asarray(self.diffusion, float)
+        K = jnp.asarray(self.degradation, float)
+        sources = jnp.where(state.alive[:, None], sources, 0.0)
 
-        def one(Dc, Kc, Sc):
-            kappa = jnp.sqrt(Kc / Dc)
-            G = self._kernel(r, a, kappa, Dc) * alive_f[None, :]  # only live sources
-            return G @ Sc
+        def solve(diffusion, degradation, rates):
+            # Keep sqrt away from zero even in the inactive branch of a batched solve.
+            ratio = degradation / diffusion
+            zero = ratio == 0
+            kappa = jnp.where(zero, 0.0, jnp.sqrt(jnp.where(zero, 1.0, ratio)))
+            return self._kernel(r, a, kappa, diffusion) @ rates
 
-        field = jax.vmap(one, in_axes=(0, 0, 1), out_axes=1)(D, K, S)
-        return state.set(self.field_name, field * alive_f[:, None])
+        if self.n_field_species > 1 and D.ndim == K.ndim == 0:
+            # All columns share the same Green's function.
+            field = solve(D, K, sources)
+        else:
+            shape = (self.n_field_species,)
+            field = jax.vmap(solve, in_axes=(0, 0, 1), out_axes=1)(
+                jnp.broadcast_to(D, shape), jnp.broadcast_to(K, shape), sources
+            )
+        return state.set(self.field_name, jnp.where(state.alive[:, None], field, 0.0))
