@@ -5,6 +5,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from jax_morph.core.geometry import free_space, periodic
 from jax_morph.core.simulate import simulate, transition_logp
 from jax_morph.core.state import StateFieldSpec, build_state_from_model
 from jax_morph.core.step import Model, SimulationStep, StepType, check_stochastic_step
@@ -46,6 +47,57 @@ def test_division_creates_volume_conserving_touching_daughter(key):
     assert np.allclose(np.asarray(s2.radius)[idx], 0.5 * m, atol=1e-6)  # volume-conserving radius
     d = float(jnp.linalg.norm(s2.position[idx[0]] - s2.position[idx[1]]))
     assert np.isclose(d, 2 * 0.5 * m, atol=1e-5)  # centers 2r' apart (touching)
+
+
+def test_periodic_division_wraps_both_directions_in_replay():
+    step = Division(n_space_dim=1)
+    state = build_state_from_model(step).init_empty(
+        capacity=3, n_space_dim=1, n_types=1, space=periodic(4.0)
+    )
+    state = state.update(
+        alive=jnp.array([True, False, False]),
+        radius=jnp.array([0.5, 0.0, 0.0]),
+        position=jnp.array([[3.9], [0.0], [4.5]]),
+    )
+    trace = {
+        'divided': jnp.array([1.0, 0.0, 0.0]),
+        'divide_eligible': jnp.array([1.0, 0.0, 0.0]),
+        'division_dir': jnp.ones((3, 1)),
+    }
+
+    replay = eqx.filter_jit(step.replay)
+    upper = replay(state, trace, dt=1.0, pathwise=True)
+    lower = replay(
+        state.set('position', state.position.at[0, 0].set(0.1)), trace, dt=1.0, pathwise=True
+    )
+
+    np.testing.assert_allclose(upper.position[:, 0], [0.15, 3.65, 4.5])
+    np.testing.assert_allclose(lower.position[:, 0], [0.35, 3.85, 4.5])
+    np.testing.assert_array_equal(lower.division_dir, trace['division_dir'])
+
+
+def test_division_custom_shift_only_receives_committed_mother_positions():
+    def shift(position, displacement):
+        return eqx.error_if(position, jnp.any(position <= 0), 'out of the chart') + displacement
+
+    step = Division(n_space_dim=1)
+    state = build_state_from_model(step).init_empty(
+        capacity=3, n_space_dim=1, n_types=1, space=(free_space()[0], shift)
+    )
+    state = state.update(
+        alive=jnp.array([True, False, False]),
+        radius=jnp.array([0.5, 0.0, 0.0]),
+        position=jnp.array([[2.0], [-8.0], [-9.0]]),
+    )
+    trace = {
+        'divided': jnp.array([1.0, 0.0, 0.0]),
+        'divide_eligible': jnp.array([1.0, 0.0, 0.0]),
+        'division_dir': jnp.ones((3, 1)),
+    }
+
+    result = eqx.filter_jit(step.replay)(state, trace, dt=1.0, pathwise=True)
+
+    np.testing.assert_allclose(result.position[:, 0], [2.25, 1.75, -9.0])
 
 
 def test_division_is_dt_consistent(key):
@@ -258,3 +310,18 @@ def test_daughter_resets_non_heritable_field_to_default(key):
         float(s2.memory[1]) == -9.0
     )  # daughter reset to default (not the stale 777, not inherited)
     assert float(s2.memory[0]) == 42.0  # the mother's own non-heritable value is preserved
+
+
+def test_division_builds_one_state_per_replay(key, monkeypatch):
+    from unittest.mock import Mock
+
+    step = Division(n_space_dim=2)
+    state = _divide_state(4, 1).set('division_rate', jnp.full(4, 50.0))
+    trace = step.sample_trace(state, dt=1.0, key=key)
+    replace = Mock(wraps=eqx.tree_at)
+    monkeypatch.setattr(eqx, 'tree_at', replace)
+    result = step.replay(state, trace, dt=1.0, pathwise=True)
+    assert replace.call_count == 1
+    assert result.born[1] and result.mother[1] == 0
+    assert result.division_rate[1] == state.division_rate[0]
+    assert eqx.tree_equal(step.trace_from_state(result), trace)

@@ -78,6 +78,6 @@ class SaturatingCellGrowth(SimulationStep):
         Returns:
             Sparse dynamic delta with a ``radius`` array of shape ``(capacity,)``.
         """
-        decay = jnp.exp(-state.growth_rate * dt / self.max_radius)
-        dr = (self.max_radius - state.radius) * (1.0 - decay)
+        fraction = -jnp.expm1(-state.growth_rate * dt / self.max_radius)
+        dr = (self.max_radius - state.radius) * fraction
         return state.deltas(radius=dr)

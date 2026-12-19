@@ -136,3 +136,20 @@ def test_injectable_periodic_space():
     )
     d = s.displacement(jnp.array([9.0, 0.0]), jnp.array([1.0, 0.0]))
     assert np.allclose(np.asarray(d), [-2.0, 0.0])  # the periodic metric is in use
+
+
+def test_init_cells_infers_type_width_and_preserves_padding():
+    State = st.build_state_from_model(_FakeModel())
+    positions = [[0.0, 0.0], [1.0, 0.0]]
+    s = State.init_cells(position=positions, celltype=[[1.0, 0.0], [0.0, 1.0]], capacity=3)
+    np.testing.assert_array_equal(s.celltype, [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]])
+    shared = State.init_cells(position=positions, celltype=[1.0, 0.0])
+    np.testing.assert_array_equal(shared.celltype, [[1.0, 0.0], [1.0, 0.0]])
+    assert State.init_cells(position=positions).celltype.shape == (2, 1)
+    assert State.init_cells(position=positions, n_types=3).celltype.shape == (2, 3)
+
+
+def test_init_cells_rejects_conflicting_type_width():
+    State = st.build_state_from_model(_FakeModel())
+    with pytest.raises(ValueError, match='celltype.*n_types'):
+        State.init_cells(position=[[0.0, 0.0]], celltype=[[1.0, 0.0]], n_types=3)

@@ -3,11 +3,8 @@
 A model's state is a generated ``BaseState`` subclass whose fields (the base fields plus every
 field the model's steps require) are real ``jax.Array`` attributes - so ``state.position`` and
 ``state.custom_field`` both work, no dict indexing. ``build_state_from_model(model, name)`` builds
-(and caches) that class. It has two constructors: the plain field-wise
-``StateCls(**field_arrays, space=...)`` (pass every field directly), and
-``StateCls.init_empty(capacity=..., n_space_dim=..., n_types=...)`` which allocates every field to
-its default (an empty, zero-live-cell state). Either way, setting an initial condition is the
-simulation's job (``state.update(...)``, or a small seeding helper it defines for itself).
+(and caches) that class. Pass complete arrays directly, allocate defaults with
+``StateCls.init_empty``, or seed a live population with ``StateCls.init_cells``.
 
 Fields have a ``scope``: ``'cell'`` (per-cell - leading capacity axis, alive-masked, resized on
 division) or ``'global'`` (not indexed by cell: simulation time ``t``, a scalar, or an Eulerian grid
@@ -157,6 +154,8 @@ class BaseState(eqx.Module):
             of shape ``(dim,)``.
 
     Methods:
+        init_cells: Seed live cells and allocate optional spare slots.
+        frame: Extract one state from a simulation history.
         set: Functionally replace one field.
         update: Functionally replace several fields.
         deltas: Build a sparse dynamic-step update.
@@ -165,6 +164,71 @@ class BaseState(eqx.Module):
     specs: Mapping = eqx.field(static=True)
     displacement: Callable = eqx.field(static=True)
     shift: Callable = eqx.field(static=True)
+
+    @classmethod
+    def init_cells(
+        cls, *, position, capacity=None, n_types=None, space=None, **fields
+    ) -> 'BaseState':
+        """Seed the first slots and leave all other slots and unspecified fields at their defaults.
+
+        Args:
+            position: Initial coordinates of shape ``(count, n_space_dim)``.
+            capacity: Allocated slots. Defaults to the number of positions.
+            n_types: Width of the cell type field. Defaults to the last dimension of
+                ``celltype`` when supplied, otherwise one.
+            space: Optional displacement and shift functions.
+            **fields: Per-cell values broadcastable to the live slice of each field.
+
+        Returns:
+            A state with one live cell per supplied position.
+
+        Raises:
+            ValueError: If positions, capacity, cell type width, or per-cell field names are invalid.
+        """
+        position = jnp.asarray(position)
+        if position.ndim != 2:
+            raise ValueError('position must have shape (count, n_space_dim)')
+        count, dim = position.shape
+        capacity = count if capacity is None else capacity
+        if capacity < count:
+            raise ValueError('capacity must accommodate every supplied position')
+        shape = jnp.asarray(fields['celltype']).shape if 'celltype' in fields else ()
+        if n_types is None:
+            n_types = shape[-1] if shape else 1
+        elif shape and shape[-1] != n_types:
+            raise ValueError(f'celltype width {shape[-1]} does not match n_types={n_types}')
+        state = cls.init_empty(capacity=capacity, n_space_dim=dim, n_types=n_types, space=space)
+        updates = {'alive': jnp.arange(capacity) < count}
+        for name, value in {'position': position, **fields}.items():
+            spec = state.specs.get(name)
+            if spec is None or spec.scope != 'cell' or name == 'alive':
+                raise ValueError(f'Cannot seed field {name!r} with init_cells')
+            target = state[name]
+            updates[name] = target.at[:count].set(jnp.asarray(value, dtype=target.dtype))
+        return state.update(**updates)
+
+    def frame(self, index: int | jax.Array) -> 'BaseState':
+        """Extract one state from an unbatched simulation history.
+
+        Args:
+            index: Integer frame index, with negative indices counting from the end.
+                Scalar JAX indices use JAX indexing semantics and can be traced.
+
+        Returns:
+            A single state with the same schema and space.
+
+        Raises:
+            ValueError: If this is not an unbatched history.
+            TypeError: If the index is not a scalar integer.
+            IndexError: If a Python index is outside the recorded frames.
+        """
+        if self.t.ndim != 1:
+            raise ValueError('frame() requires an unbatched history')
+        if jnp.ndim(index) != 0 or not jnp.issubdtype(jnp.result_type(index), jnp.integer):
+            raise TypeError('frame() requires a scalar integer index')
+        if not isinstance(index, jax.Array) and not -len(self.t) <= index < len(self.t):
+            raise IndexError(f'Frame index {index} out of range')
+        return jax.tree_util.tree_map(lambda value: value[index], self)
 
     def __getitem__(self, name: str) -> jax.Array:
         """Return the field array named ``name``."""
@@ -200,9 +264,9 @@ class BaseState(eqx.Module):
         The result is a same-typed pytree that carries this state's static schema and space but
         holds an array only for the fields passed in (each a per-``dt`` increment) and ``None``
         everywhere else - the Equinox "updates" idiom. A dynamic step returns one of these; the
-        model sums them across dynamic writers and applies them with ``eqx.apply_updates``, so
-        untouched fields (``None``) are left exactly as they were and bool/discrete base fields like
-        ``alive`` are never accidentally integrated.
+        model sums them across dynamic writers before applying them, including using ``shift`` for
+        positions. Untouched fields (``None``) are left as they were, including bool/discrete base
+        fields like ``alive``.
 
         Args:
             **fields: Per-``dt`` increments keyed by field name.
@@ -334,10 +398,9 @@ def build_state_from_model(model: object, name: str | None = None) -> type[BaseS
     """Generate (and cache) a ``BaseState`` subclass for ``model`` with fields as real attributes.
 
     The full schema is the always-present base fields (the state's) merged with the model's
-    ``state_requires()``. The returned class has two constructors: the plain field-wise
-    ``StateCls(**field_arrays, space=...)`` and ``StateCls.init_empty(capacity=..., n_space_dim=...,
-    n_types=..., space=...)`` (allocate an empty state); seed an initial condition with
-    ``state.update(...)``. ``name`` sets the class name and is capitalized (``'elongation'`` ->
+    ``state_requires()``. The returned class accepts complete field arrays, or can allocate
+    defaults with ``init_empty`` and seed live cells with ``init_cells``.
+    ``name`` sets the class name and is capitalized (``'elongation'`` ->
     ``ElongationState``); default is ``State``.
 
     Args:

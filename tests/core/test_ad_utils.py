@@ -58,6 +58,15 @@ def test_safe_log_value_and_gradient_are_finite_at_and_below_zero():
     assert np.isclose(float(jax.grad(ad.safe_log)(jnp.array(2.0))), 0.5)
 
 
+def test_float16_safe_log_and_hazard_scores_are_finite_at_boundaries():
+    rate = jnp.array([0.0, 40.0], dtype=jnp.float16)
+    no_event = jnp.zeros_like(rate)
+
+    sentinel = jax.jit(ad.safe_log)(rate[0])
+    assert bool(jnp.isfinite(sentinel)) and float(sentinel) < 0.0
+    np.testing.assert_array_equal(jax.jit(ad._hazard_logp)(no_event, rate), [0.0, -40.0])
+
+
 def test_safe_divide_value_and_gradient_are_finite_at_zero_denominator():
     def div(a, b):
         return ad.safe_divide(a, b)
@@ -71,3 +80,15 @@ def test_safe_divide_value_and_gradient_are_finite_at_zero_denominator():
     assert np.isclose(float(div(jnp.array(3.0), jnp.array(4.0))), 0.75)
     assert np.isclose(float(jax.grad(div, argnums=0)(jnp.array(3.0), jnp.array(4.0))), 0.25)
     assert np.isclose(float(jax.grad(div, argnums=1)(jnp.array(3.0), jnp.array(4.0))), -3.0 / 16.0)
+
+
+def test_sample_bernoulli_st_accepts_python_probability(key):
+    assert ad.sample_bernoulli_st(key, 0.5) == jax.random.bernoulli(key, 0.5)
+
+
+def test_hazard_logp_preserves_weak_float64():
+    with jax.enable_x64(True):
+        hazard = jnp.full((1,), 0.7)
+        score = ad._hazard_logp(jnp.zeros(1, jnp.float32), hazard)
+        assert score.dtype == jnp.float64
+        np.testing.assert_array_equal(score, [-0.7])

@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 
 import jax_morph as jxm
+from jax_morph.physics import DEATH_RATE, DIVISION_RATE, Death, Division
 
 # A shared spec so a producer's write and a consumer's read merge to the same field.
 EMIT = jxm.StateFieldSpec('emit', shape=(), heritable=False)
@@ -86,6 +87,48 @@ class SetProb(jxm.SimulationStep):
 
     def __call__(self, state, *, dt, key):
         return state.set('prob', jax.nn.sigmoid(self.w) * jnp.ones_like(state.radius))
+
+
+class SetHazardRate(jxm.SimulationStep):
+    step_type = jxm.StepType.QUASISTATIC
+    rate: jax.Array
+    spec: jxm.StateFieldSpec = eqx.field(static=True)
+
+    def state_writes(self):
+        return (self.spec,)
+
+    def __call__(self, state, *, dt, key):
+        return state.set(self.spec.name, jnp.broadcast_to(self.rate, (state.n_cells,)))
+
+
+@pytest.mark.parametrize(
+    ('step', 'spec', 'action', 'eligible'),
+    [
+        (Death(), DEATH_RATE, 'died', 'die_eligible'),
+        (Division(n_space_dim=2), DIVISION_RATE, 'divided', 'divide_eligible'),
+    ],
+)
+@pytest.mark.parametrize(('dtype', 'rate'), [(jnp.float32, 40.0), (jnp.float64, 80.0)])
+@pytest.mark.parametrize('event', [False, True])
+def test_transition_hazard_score_stays_accurate_at_high_rates(
+    step, spec, action, eligible, dtype, rate, event
+):
+    dt = 0.5
+    model = jxm.Model([SetHazardRate(jnp.array(rate, dtype=dtype), spec), step])
+    state = jxm.build_state_from_model(model).init_empty(capacity=2, n_space_dim=2, n_types=1)
+    state = state.update(alive=jnp.array([True, False]), radius=jnp.array([0.5, 0.0]))
+    observed = state.update(**{action: jnp.array([event, False]), eligible: jnp.array([1.0, 0.0])})
+
+    def score(rate):
+        model = jxm.Model([SetHazardRate(rate, spec), step])
+        return jxm.transition_logp(model, state, observed, dt=dt)
+
+    value, gradient = jax.value_and_grad(score)(jnp.array(rate, dtype=dtype))
+    survival = np.exp(-rate * dt)
+    expected = np.log1p(-survival) if event else -rate * dt
+    expected_gradient = dt * survival / (1.0 - survival) if event else -dt
+    np.testing.assert_allclose(value, expected, rtol=1e-6, atol=0.0)
+    np.testing.assert_allclose(gradient, expected_gradient, rtol=1e-6, atol=0.0)
 
 
 class Flip(jxm.StochasticStep):
@@ -553,6 +596,38 @@ def test_score_selection_rejects_boolean_masks_and_out_of_range(key):
         jxm.transition_logp(model, s0, s1, 1.0, score=[5])
 
 
+@pytest.mark.parametrize('score_by_default', [True, False])
+def test_replay_only_step_requires_logp_only_when_selected(key, score_by_default):
+    class ReplayOnly(jxm.StochasticStep):
+        step_type = jxm.StepType.DISCRETE
+
+        def trace_writes(self):
+            return (EMIT,)
+
+        def sample_trace(self, state, *, dt, key):
+            return {'emit': jnp.ones_like(state.emit)}
+
+        def replay(self, state, trace, *, dt, pathwise):
+            return state.update(emit=trace['emit'])
+
+    react = React(w=jnp.array(-1.0))
+    model = jxm.Model([ReplayOnly(score_by_default=score_by_default), react])
+    s0 = _seed(model, capacity=3, n_live=2)
+    s1 = jxm.simulate(model, s0, n_steps=1, key=key)
+    expected = react.logp(s1, react.trace_from_state(s1), 1.0)
+    np.testing.assert_allclose(jxm.transition_logp(model, s0, s1, score=[1]), expected)
+
+    invalid = ['all', [0]]
+    if score_by_default:
+        invalid.append(None)
+    else:
+        np.testing.assert_allclose(jxm.transition_logp(model, s0, s1), expected)
+
+    for score in invalid:
+        with pytest.raises(NotImplementedError, match=r'step 0 \(ReplayOnly\).*logp'):
+            jxm.transition_logp(model, s0, s1, score=score)
+
+
 def test_trace_field_collision_and_reserved_name_are_rejected_at_construction():
     # Two stochastic steps declaring the same trace field name would share one allocation and clobber
     # each other's recorded action -> rejected at construction (the tests namespace by tag to avoid).
@@ -560,31 +635,24 @@ def test_trace_field_collision_and_reserved_name_are_rejected_at_construction():
         jxm.Model([MaybeDivide(p=jnp.array(0.3)), MaybeDivide(p=jnp.array(0.6))])
 
     # a trace field shadowing a base (or physical) field would be wiped by the macro-step reset.
-    class BadTrace(jxm.StochasticStep):
-        step_type = jxm.StepType.DISCRETE
-
+    class BadTrace(MaybeDivide):
         def trace_writes(self):
             return (jxm.RADIUS,)  # 'radius' is a base field
 
     with pytest.raises(ValueError, match='collides'):
-        jxm.Model([BadTrace()])
+        jxm.Model([BadTrace(p=jnp.array(0.5))])
 
 
 def test_dynamic_trace_field_with_nonzero_default_is_rejected_at_construction():
     # A dynamic (additive) trace field must default to 0: the per-macro-step reset then additive
     # accumulate would otherwise record default + value (and leave the raw default on dead slots),
     # silently corrupting exactly the quantity logp scores. Rejected at construction.
-    class BadDynamicTrace(jxm.StochasticStep):
-        step_type = jxm.StepType.DYNAMIC
-
-        def state_writes(self):
-            return (U,)
-
+    class BadDynamicTrace(Kick):
         def trace_writes(self):
             return (jxm.StateFieldSpec('bad_dx', shape=(), heritable=False, default=5.0),)
 
     with pytest.raises(ValueError, match='must default to 0'):
-        jxm.Model([BadDynamicTrace()])
+        jxm.Model([BadDynamicTrace(log_std=jnp.array(0.0))])
 
 
 def test_reset_preserves_read_only_state_fields_across_a_stochastic_macro_step(key):
@@ -626,18 +694,13 @@ def test_transition_logp_zero_without_stochastic_steps():
     assert float(jxm.transition_logp(model, s, s, 1.0)) == 0.0
 
 
-def test_stochastic_step_without_replay_raises(key):
-    class NoReplay(jxm.StochasticStep):
+def test_stochastic_step_requires_sampling_and_replay_at_instantiation():
+    class IncompleteStep(jxm.StochasticStep):
         step_type = jxm.StepType.DISCRETE
-        p: jax.Array
 
-        def trace_writes(self):
-            return (jxm.StateFieldSpec('divided', shape=(), heritable=False),)
-
-    model = jxm.Model([NoReplay(p=jnp.array(0.5))])
-    s0 = _seed(model, capacity=2, n_live=0)
-    with pytest.raises(NotImplementedError, match='sample_trace'):
-        model(s0, dt=1.0, key=key)  # __call__ needs sample_trace + replay
+    with pytest.raises(TypeError, match='sample_trace') as error:
+        IncompleteStep()
+    assert 'replay' in str(error.value)
 
 
 def test_bernoulli_logp_matches_reference_and_is_boundary_safe():
@@ -657,3 +720,33 @@ def test_categorical_logp_matches_log_softmax():
     onehot = jnp.array([0.0, 1.0, 0.0])
     lp = jxm.ad_utils.categorical_logp(onehot, logits)
     assert np.isclose(float(lp), float(jax.nn.log_softmax(logits)[1]))
+
+
+@pytest.mark.parametrize(
+    'step, spec, action',
+    [(Death(), DEATH_RATE, 'died'), (Division(n_space_dim=2), DIVISION_RATE, 'divided')],
+)
+def test_weak_float64_rate_preserves_sampling_and_replay_gradients(step, spec, action, key):
+    with jax.enable_x64(True):
+        state = jxm.build_state_from_model(step).init_cells(
+            position=[[0.0, 0.0]], capacity=2, radius=0.5
+        )
+        rate = jnp.asarray(20.0)
+        assert rate.weak_type
+
+        def rollout(x):
+            model = jxm.Model([SetHazardRate(x, spec), step])
+            return jxm.simulate(model, state, 1, key=key, history=True)
+
+        history = rollout(rate)
+        path = eqx.filter_grad(lambda x: rollout(x)[action][1, 0])(rate)
+
+        def score(x):
+            model = jxm.Model([SetHazardRate(x, spec), step])
+            return jxm.trajectory_logp(model, history).sum()
+
+        value, gradient = eqx.filter_value_and_grad(score)(rate)
+        survival = np.exp(-20.0)
+        np.testing.assert_allclose(path, survival, rtol=1e-7)
+        np.testing.assert_allclose(value, np.log1p(-survival), rtol=1e-12)
+        np.testing.assert_allclose(gradient, survival / (1 - survival), rtol=1e-12)

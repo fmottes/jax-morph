@@ -24,7 +24,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..core.ad_utils import bernoulli_logp, safe_norm, sample_bernoulli_st
+from ..core.ad_utils import _hazard_logp, _hazard_precision, safe_norm, sample_bernoulli_st
+from ..core.geometry import _shift_selected
 from ..core.state import ALIVE, CELLTYPE, POSITION, RADIUS, StateFieldSpec
 from ..core.step import StepType, StochasticStep
 
@@ -33,6 +34,7 @@ __all__ = ['DIVISION_RATE', 'Division', 'reconstruct_lineage']
 # Per-cell hazard rate: heritable (a daughter inherits its propensity; a controller that rewrites it
 # each macro-step makes that moot). Exported so a control step can declare the SAME spec.
 DIVISION_RATE = StateFieldSpec('division_rate', heritable=True)
+_DIVISION_OVERFLOW = StateFieldSpec('division_overflow', scope='global', heritable=False)
 
 
 class Division(StochasticStep):
@@ -87,10 +89,15 @@ class Division(StochasticStep):
         self.score_by_default = score_by_default
 
     def state_reads(self):
-        """Reads the per-cell hazard rate and the optional per-cell orientation axis."""
+        """Read the division rate, axis, base cell fields and accumulated overflow."""
         return (
             DIVISION_RATE,
             StateFieldSpec('division_axis', shape=(self.n_space_dim,), heritable=True),
+            POSITION,
+            RADIUS,
+            CELLTYPE,
+            ALIVE,
+            _DIVISION_OVERFLOW,
         )
 
     def state_writes(self):
@@ -100,7 +107,7 @@ class Division(StochasticStep):
             RADIUS,
             CELLTYPE,
             ALIVE,
-            StateFieldSpec('division_overflow', scope='global', heritable=False),
+            _DIVISION_OVERFLOW,
             StateFieldSpec('born', heritable=False),
             StateFieldSpec('mother', dtype=int, default=-1, heritable=False),
         )
@@ -113,10 +120,14 @@ class Division(StochasticStep):
             StateFieldSpec('division_dir', shape=(self.n_space_dim,), heritable=False),
         )
 
+    def _hazard(self, state, dt):
+        """Return the integrated per-cell hazard used for sampling and scoring."""
+        return jnp.maximum(_hazard_precision(state.division_rate), 0.0) * dt
+
     def _dist(self, state, dt):
-        """Per-cell probability ``p = 1 - exp(-lambda*dt)`` (single source for sample and score)."""
-        rate = jnp.clip(state.division_rate, 0.0, None)
-        return -jnp.expm1(-rate * dt)
+        """Return the per-cell event probability used for sampling."""
+        dtype = jnp.result_type(state.division_rate, dt, 0.0)
+        return (-jnp.expm1(-self._hazard(state, dt))).astype(dtype)
 
     def sample_trace(self, state, *, dt, key):
         """Draw division actions and oriented placement directions.
@@ -181,29 +192,21 @@ class Division(StochasticStep):
         offset = (state.radius * m)[:, None] * trace['division_dir']
         radius = state.radius * (1.0 - committed_soft * (1.0 - m))
         radius = radius.at[new_slot].set(state.radius * m, mode='drop')
-        position = state.position + committed_soft[:, None] * offset
-        position = position.at[new_slot].set(state.position - offset, mode='drop')
+        position = _shift_selected(
+            state.shift, state.position, committed_soft[:, None] * offset, committed
+        )
+        daughter_position = _shift_selected(state.shift, state.position, -offset, committed)
+        position = position.at[new_slot].set(daughter_position, mode='drop')
         alive = state.alive.at[new_slot].set(True, mode='drop')
-        state = state.update(radius=radius, position=position, alive=alive)
-
-        # Give each daughter its cell-scope fields: heritable ones inherit the mother's value, the
-        # rest are (re)initialised to their default - the free slot may be a recycled dead cell still
-        # holding stale values, and the StateFieldSpec contract is that a non-heritable field starts
-        # at its default on a newborn daughter. Base fields (position/radius/alive) are set above and
-        # globals (grids) are not per-cell, so both are skipped.
-        for name, spec in state.specs.items():
-            if name in ('position', 'radius', 'alive') or spec.scope != 'cell':
-                continue
-            val = state[name]
-            fill = val if spec.heritable else spec.default
-            state = state.set(name, val.at[new_slot].set(fill, mode='drop'))
-
         # lineage: born flag on daughter slots, mother = parent slot index (sentinel elsewhere)
         born = jnp.zeros(n, state.radius.dtype).at[new_slot].set(1.0, mode='drop')
         mother = jnp.full((n,), -1, state.mother.dtype).at[new_slot].set(jnp.arange(n), mode='drop')
         n_dropped = jnp.sum(divide) - jnp.sum(committed)
         # co-emit the trace fields (so scoring reads them back) and accumulate the capped overflow
-        return state.update(
+        updates = dict(
+            position=position,
+            radius=radius,
+            alive=alive,
             born=born,
             mother=mother,
             divided=trace['divided'],
@@ -212,6 +215,14 @@ class Division(StochasticStep):
             division_overflow=state.division_overflow
             + n_dropped.astype(state.division_overflow.dtype),
         )
+
+        # Inherit or reset the remaining per-cell fields, including recycled slots.
+        for name, spec in state.specs.items():
+            if spec.scope == 'cell' and name not in updates:
+                value = state[name]
+                fill = value if spec.heritable else spec.default
+                updates[name] = value.at[new_slot].set(fill, mode='drop')
+        return state.update(**updates)
 
     def logp(self, state, trace, dt):
         """Score recorded division actions over cells alive at the decision.
@@ -225,7 +236,7 @@ class Division(StochasticStep):
             Scalar sum of eligible-cell Bernoulli log-probabilities.
         """
         return jnp.sum(
-            bernoulli_logp(trace['divided'], self._dist(state, dt)) * trace['divide_eligible']
+            _hazard_logp(trace['divided'], self._hazard(state, dt)) * trace['divide_eligible']
         )
 
 

@@ -43,6 +43,14 @@ class GrowRate(SimulationStep):
         return state.deltas(radius=dt * jnp.ones_like(state.radius))
 
 
+def test_simulation_step_requires_call_at_instantiation():
+    class IncompleteStep(SimulationStep):
+        step_type = StepType.DISCRETE
+
+    with pytest.raises(TypeError, match='__call__'):
+        IncompleteStep()
+
+
 def test_valid_model_builds_and_requires_merges():
     m = Model([Produce('chemical'), Need('chemical')])
     req = _by_name(m.state_requires())
@@ -58,6 +66,9 @@ def test_requires_is_union_of_reads_and_writes():
 
         def state_writes(self):
             return (StateFieldSpec('signal', shape=()),)
+
+        def __call__(self, state, *, dt, key):
+            return state
 
     req = _by_name(ReadWrite().state_requires())
     assert set(req) == {'chemical', 'signal'}

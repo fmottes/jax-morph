@@ -13,7 +13,7 @@ intact.
 
 import jax.numpy as jnp
 
-from ..core.ad_utils import bernoulli_logp, sample_bernoulli_st
+from ..core.ad_utils import _hazard_logp, _hazard_precision, sample_bernoulli_st
 from ..core.state import ALIVE, StateFieldSpec
 from ..core.step import StepType, StochasticStep
 
@@ -57,8 +57,8 @@ class Death(StochasticStep):
         self.score_by_default = score_by_default
 
     def state_reads(self):
-        """Read the per-cell death hazard rate."""
-        return (DEATH_RATE,)
+        """Read the per-cell death hazard rate and eligibility mask."""
+        return (DEATH_RATE, ALIVE)
 
     def state_writes(self):
         """Write the alive mask and persistent per-step death record."""
@@ -71,10 +71,14 @@ class Death(StochasticStep):
             StateFieldSpec('die_eligible', heritable=False),
         )
 
+    def _hazard(self, state, dt):
+        """Return the integrated per-cell hazard used for sampling and scoring."""
+        return jnp.maximum(_hazard_precision(state.death_rate), 0.0) * dt
+
     def _dist(self, state, dt):
-        """Return the exact per-cell hazard probability used for sampling and scoring."""
-        rate = jnp.clip(state.death_rate, 0.0, None)
-        return -jnp.expm1(-rate * dt)
+        """Return the per-cell event probability used for sampling."""
+        dtype = jnp.result_type(state.death_rate, dt, 0.0)
+        return (-jnp.expm1(-self._hazard(state, dt))).astype(dtype)
 
     def sample_trace(self, state, *, dt, key):
         """Draw forward-exact, backward-straight-through death actions.
@@ -124,4 +128,4 @@ class Death(StochasticStep):
         Returns:
             Scalar sum of eligible-cell Bernoulli log-probabilities.
         """
-        return jnp.sum(bernoulli_logp(trace['died'], self._dist(state, dt)) * trace['die_eligible'])
+        return jnp.sum(_hazard_logp(trace['died'], self._hazard(state, dt)) * trace['die_eligible'])

@@ -11,6 +11,9 @@ it and its callers, not a runtime flag.
 
 import jax
 import jax.numpy as jnp
+import numpy as np
+
+from .ad_utils import _live_operands
 
 __all__ = ['free_space', 'periodic', 'pairwise_displacements', 'neighbor_sum']
 
@@ -43,31 +46,70 @@ _PERIODIC_CACHE: dict = {}
 def periodic(box):
     """Periodic orthorhombic box of side lengths ``box`` (scalar or (dim,)); minimum-image.
 
-    Memoised on the box value so ``periodic(box)`` returns the same function objects for equal
-    boxes - equal-box states then share one static space identity and do not force a recompile
-    (same discipline as ``free_space`` and the generated state-class cache).
+    Memoised on the box value and dtype so equal boxes at the same precision share one static
+    space identity and do not force a recompile. The cached box values live on the host.
+    Both operations use the floating-point precision of their coordinates.
 
     Args:
         box: Scalar side length or vector of per-axis side lengths.
 
     Returns:
         A memoized ``(displacement, shift)`` pair implementing minimum-image wrapping.
+
+    Raises:
+        ValueError: If the box is empty or any length is nonfinite or nonpositive.
     """
-    box = jnp.asarray(box, float)
-    key = float(box) if box.ndim == 0 else tuple(float(v) for v in box.reshape(-1))
+    box = np.asarray(box, dtype=jnp.result_type(float))
+    if not box.size or not np.all(np.isfinite(box) & (box > 0)):
+        raise ValueError('Box must be nonempty with finite and positive lengths')
+    size = float(box) if box.ndim == 0 else tuple(float(v) for v in box.reshape(-1))
+    key = (size, box.dtype.str)
     cached = _PERIODIC_CACHE.get(key)
     if cached is not None:
         return cached
 
     def displacement(Ra, Rb):
         d = Ra - Rb
-        return d - box * jnp.round(d / box)
+        lengths = jnp.asarray(size, dtype=jnp.result_type(d, 1.0))
+        return d - lengths * jnp.round(d / lengths)
 
     def shift(R, dR):
-        return jnp.mod(R + dR, box)
+        position = R + dR
+        lengths = jnp.asarray(size, dtype=jnp.result_type(position, 1.0))
+        return jnp.mod(position, lengths)
 
-    _PERIODIC_CACHE[key] = (displacement, shift)
-    return _PERIODIC_CACHE[key]
+    return _PERIODIC_CACHE.setdefault(key, (displacement, shift))
+
+
+def _periodic_box_key(displacement, shift):
+    """Find the box value and dtype associated with a built-in periodic space, if any."""
+    for key, cached_space in tuple(_PERIODIC_CACHE.items()):
+        if displacement is cached_space[0] and shift is cached_space[1]:
+            return key
+    return None
+
+
+def _shift_selected(shift, positions, displacements, selected):
+    """Apply a space's shift to selected slots and keep the other positions."""
+    mask = selected[:, None]
+    if shift is _free_shift:
+        moved = positions + jnp.where(mask, displacements, 0)
+    elif any(shift is built_in_shift for _, built_in_shift in tuple(_PERIODIC_CACHE.values())):
+        moved = jax.vmap(shift)(jnp.where(mask, positions, 0), jnp.where(mask, displacements, 0))
+    else:
+
+        def move(position, displacement, move_cell):
+            output = jax.eval_shape(shift, position, displacement)
+            any_moves, operands = _live_operands(move_cell, (position, displacement))
+            return jax.lax.cond(
+                any_moves,
+                lambda args: shift(*args),
+                lambda _: jnp.zeros(output.shape, output.dtype),
+                operands,
+            )
+
+        moved = jax.vmap(move)(positions, displacements, selected)
+    return jnp.where(mask, moved, positions)
 
 
 def _callable_descriptor(function):
@@ -89,15 +131,14 @@ def _space_descriptor(space):
         raise TypeError('space must be a (displacement, shift) pair') from error
     if displacement is _free_displacement and shift is _free_shift:
         return {'kind': 'free'}
-    for key, cached_space in _PERIODIC_CACHE.items():
-        if (displacement is cached_space[0]) and (shift is cached_space[1]):
-            box = key if isinstance(key, float) else list(key)
-            box_array = jnp.asarray(box, float)
-            return {
-                'kind': 'periodic',
-                'box': box,
-                'box_dtype': box_array.dtype.str,
-            }
+    key = _periodic_box_key(displacement, shift)
+    if key is not None:
+        size, dtype = key
+        return {
+            'kind': 'periodic',
+            'box': size if isinstance(size, float) else list(size),
+            'box_dtype': dtype,
+        }
     return {
         'kind': 'custom',
         'displacement': _callable_descriptor(displacement),
@@ -130,7 +171,7 @@ def _space_from_descriptor(descriptor, *, space=None):
             raise ValueError('periodic space descriptor has an invalid box dtype') from error
         if not jnp.issubdtype(saved_dtype, jnp.floating):
             raise ValueError('periodic space descriptor box dtype must be floating')
-        current_dtype = jnp.asarray(box, float).dtype
+        current_dtype = jnp.result_type(float)
         if current_dtype != saved_dtype:
             raise ValueError(
                 f'periodic box dtype {saved_dtype.str!r} cannot be reconstructed exactly; '

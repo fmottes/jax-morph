@@ -14,6 +14,7 @@ with parameters live. ``trajectory_logp`` carries the reconstructed state across
 single-transition replay machinery and each stochastic step's ``logp`` hook.
 """
 
+import abc
 from collections.abc import Iterable
 from enum import StrEnum
 
@@ -21,7 +22,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 
-from .state import BASE_SPECS, BaseState, StateFieldSpec, merge_specs
+from .geometry import _shift_selected
+from .state import BASE_SPECS, POSITION, BaseState, StateFieldSpec, merge_specs
 
 __all__ = [
     'StepType',
@@ -30,8 +32,6 @@ __all__ = [
     'Model',
     'check_stochastic_step',
 ]
-
-_PLACEHOLDER_KEY = jax.random.PRNGKey(0)  # deterministic steps ignore the key
 
 
 def _is_bool_like(x):
@@ -123,6 +123,7 @@ class SimulationStep(eqx.Module):
         """
         return False
 
+    @abc.abstractmethod
     def __call__(self, state: BaseState, *, dt: float | jax.Array, key: jax.Array) -> BaseState:
         """Apply the step over ``dt``; return a state (see the class docstring for the contract).
 
@@ -164,12 +165,12 @@ class StochasticStep(SimulationStep):
     step has nothing to reparameterize and uses the realized action regardless. The model always
     passes ``pathwise = not scored``.
 
-    Subclasses implement ``trace_writes`` (the recorded fields), ``sample_trace``,
-    ``replay(state, trace, *, dt, pathwise)`` and ``logp(state, trace, dt)``;
-    ``trace_from_state`` has a default (read the declared trace fields back out of a state) and is
-    overridden only for a bespoke layout. ``_dist`` is the recommended single source of the
-    distribution's parameters, shared by ``sample_trace`` and ``logp`` so a step cannot sample under
-    one distribution and score under another.
+    Subclasses implement ``trace_writes`` (the recorded fields), ``sample_trace``, and
+    ``replay(state, trace, *, dt, pathwise)``. Steps selected for scoring also implement
+    ``logp(state, trace, dt)``. A replay-only step can set ``score_by_default=False``.
+    ``trace_from_state`` reads the declared trace fields out of a state by default. Override it
+    only for a bespoke layout. ``_dist`` is the recommended single source of the distribution's
+    parameters, shared by ``sample_trace`` and ``logp``.
 
     Attributes:
         score_by_default: Whether a scorer with ``score=None`` includes this stochastic step.
@@ -234,6 +235,7 @@ class StochasticStep(SimulationStep):
         """
         raise NotImplementedError(f'{type(self).__name__} does not define _dist')
 
+    @abc.abstractmethod
     def sample_trace(
         self, state: BaseState, *, dt: float | jax.Array, key: jax.Array
     ) -> dict[str, jax.Array]:
@@ -272,6 +274,7 @@ class StochasticStep(SimulationStep):
         """
         return {spec.name: state[spec.name] for spec in self.trace_writes()}
 
+    @abc.abstractmethod
     def replay(
         self,
         state: BaseState,
@@ -344,21 +347,25 @@ def _accumulate_dynamic(state, deltas):
 
     ``deltas`` is the list of sparse delta states returned by the dynamic steps (each evaluated at
     the same post-quasistatic ``state``). Fields are summed by name via attribute access (``None``
-    means "not touched by this step" and is skipped), so multiple dynamic writers of a field
-    accumulate. Cell-scope totals are zeroed on dead slots; the summed delta is then applied with
-    ``eqx.apply_updates``, which leaves every untouched (``None``) field exactly as it was.
+    means "not touched by this step" and is skipped). The summed position displacement is applied
+    with the space's shift function; other deltas are added. Dead cell slots and untouched fields
+    retain their previous values.
     """
-    totals = {}
+    updates = {}
     for name, spec in state.specs.items():
         contribs = [getattr(d, name) for d in deltas if getattr(d, name) is not None]
         if not contribs:
             continue
         total = sum(contribs[1:], contribs[0])
+        value = state[name]
+        if name == POSITION.name:
+            updates[name] = _shift_selected(state.shift, value, total, state.alive)
+            continue
         if spec.scope == 'cell':  # dead cells are not integrated; globals (grids) are not masked
             mask = state.alive.reshape((state.n_cells,) + (1,) * (total.ndim - 1))
             total = jnp.where(mask, total, jnp.zeros_like(total))
-        totals[name] = total
-    return eqx.apply_updates(state, state.deltas(**totals))
+        updates[name] = value + total
+    return state.update(**updates) if updates else state
 
 
 class Model(eqx.Module):
@@ -375,6 +382,7 @@ class Model(eqx.Module):
     Methods:
         __call__: Advance one hybrid macro-step.
         state_requires: Return the full step-declared state schema.
+        summary: Show steps in execution order with declared inputs, outputs and traces.
     """
 
     steps: tuple
@@ -463,6 +471,30 @@ class Model(eqx.Module):
         # Trigger the full consistency merge (cross-step AND against the base specs) in one line,
         # without owning a schema: the state constructor re-does this merge to allocate the state.
         merge_specs(BASE_SPECS, self.state_requires())
+
+    def summary(self) -> str:
+        """List steps in execution order with original indices and declared field dependencies.
+
+        Returns:
+            One line per step, including trace fields and default scoring for stochastic steps.
+        """
+
+        def names(specs):
+            return ', '.join(spec.name for spec in specs) or '-'
+
+        lines = []
+        for phase in (StepType.QUASISTATIC, StepType.DYNAMIC, StepType.DISCRETE):
+            for index, step in enumerate(self.steps):
+                if step.step_type is not phase:
+                    continue
+                line = (
+                    f'{phase.value} [{index}] {type(step).__name__}  '
+                    f'reads={names(step.state_reads())}  writes={names(step.state_writes())}'
+                )
+                if step.is_stochastic:
+                    line += f'  trace={names(step.trace_writes())}  score_by_default={step.score_by_default}'
+                lines.append(line)
+        return '\n'.join(lines)
 
     def _reset_traces(self, state):
         """Reset every stochastic step's trace fields to their defaults (start of a macro-step).
@@ -560,7 +592,7 @@ class Model(eqx.Module):
 
         def per_step(i, step, state):
             if not step.is_stochastic:
-                return step(state, dt=dt, key=_PLACEHOLDER_KEY)  # deterministic, params live
+                return step(state, dt=dt, key=jax.random.PRNGKey(0))  # deterministic, params live
             trace = step.trace_from_state(recorded_next)
             if i in scored:
                 total.append(step.logp(state, trace, dt))
@@ -574,26 +606,27 @@ class Model(eqx.Module):
     def _resolve_score(self, score):
         """Resolve a ``score=`` argument to a static ``frozenset`` of indices into ``self.steps``.
 
-        ``None`` -> the ``score_by_default`` stochastic steps; ``'all'`` -> every stochastic step; an
-        iterable of ints -> those indices. A boolean mask is rejected rather than reinterpreted
-        (``bool`` subclasses ``int``, so a mask would silently read as the index set ``{0, 1}``);
-        selecting a non-stochastic step is an error.
+        ``None`` -> the ``score_by_default`` stochastic steps; ``'all'`` -> every stochastic step;
+        an iterable of ints -> those indices. A boolean mask is rejected rather than reinterpreted
+        (``bool`` subclasses ``int``, so a mask would silently read as the index set ``{0, 1}``).
+        Every selected step must be stochastic and implement ``logp``.
         """
         stochastic = frozenset(i for i, s in enumerate(self.steps) if s.is_stochastic)
         if score is None:
-            return frozenset(i for i in stochastic if self.steps[i].score_by_default)
-        if isinstance(score, str):
-            if score == 'all':
-                return stochastic
-            raise ValueError(
-                f'score={score!r} not understood; use None, "all", or an iterable of step indices'
-            )
-        seq = list(score)
-        if any(_is_bool_like(x) for x in seq):
-            raise ValueError(
-                'score does not accept boolean masks; pass the indices of the steps to score'
-            )
-        chosen = frozenset(int(i) for i in seq)
+            chosen = frozenset(i for i in stochastic if self.steps[i].score_by_default)
+        elif isinstance(score, str):
+            if score != 'all':
+                raise ValueError(
+                    f'score={score!r} not understood; use None, "all", or an iterable of step indices'
+                )
+            chosen = stochastic
+        else:
+            seq = list(score)
+            if any(_is_bool_like(x) for x in seq):
+                raise ValueError(
+                    'score does not accept boolean masks; pass the indices of the steps to score'
+                )
+            chosen = frozenset(int(i) for i in seq)
         n = len(self.steps)
         out_of_range = sorted(i for i in chosen if i < 0 or i >= n)
         if out_of_range:
@@ -603,6 +636,14 @@ class Model(eqx.Module):
         non_stochastic = sorted(chosen - stochastic)
         if non_stochastic:
             raise ValueError(f'score selects non-stochastic step indices {non_stochastic}')
+
+        for i in sorted(chosen):
+            step = self.steps[i]
+            logp = getattr(step, 'logp', None)
+            if not callable(logp) or getattr(logp, '__func__', None) is StochasticStep.logp:
+                raise NotImplementedError(
+                    f'Cannot score step {i} ({type(step).__name__}) without a logp implementation'
+                )
         return chosen
 
     def state_requires(self) -> tuple[StateFieldSpec, ...]:
