@@ -51,3 +51,11 @@ def test_docs_guide_pages_are_relative_symlinks_to_package_resources():
         assert link.is_symlink()
         assert not link.readlink().is_absolute()
         assert link.resolve() == target.resolve()
+
+
+def test_guide_discovery_skips_hidden_entries(tmp_path):
+    (tmp_path / '._index.md').touch()
+    (tmp_path / '.hidden').mkdir()
+    (tmp_path / '.hidden' / 'file.md').touch()
+    (tmp_path / 'visible.md').touch()
+    assert list(jxm.guides._iter_guide_names(tmp_path)) == ['visible']

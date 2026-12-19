@@ -20,6 +20,12 @@ callables. The file supplies only ordinary-field `jax.Array` leaves and ordinary
 `bool`, `int`, `float`, and `complex` leaves. Python scalar categories are restored exactly: they
 remain filtered/static under Equinox, while array parameters remain arrays and optimizable.
 `eqx.field(static=True)` values are structure, not checkpoint payload; they must match the template.
+For relaxation checkpoints written before force residual recording was available, use a template
+with `record_force_residual=False`, the default. This applies to subclasses as well. Static fields
+declared by the subclass still need to match. The default `RelaxationOptions()` also preserves
+older checkpoint signatures. Custom `solver_options` must match the template. Real-valued entries
+such as `alpha_start=0` and `alpha_start=0.0` are equivalent, including in older checkpoints.
+Relaxation constructors convert NumPy scalar settings to Python scalars before saving.
 Other ordinary dynamic leaf types are rejected rather than copied from the template; declare genuine
 structural objects and callables with `eqx.field(static=True)`.
 

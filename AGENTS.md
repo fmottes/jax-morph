@@ -50,15 +50,18 @@ uv sync --all-extras --group dev --group docs --group notebook   # set up the en
 uv run ruff check .                              # lint
 uv run ruff format --check .                     # verify formatting
 uv run pytest -q                                 # default suite; x64 + debug_nans enabled
-uv run pytest -m acceptance -q                   # heavy, main-gated acceptance test
+JAX_ENABLE_X64=0 uv run pytest -q tests/test_precision.py  # low-precision regressions
+JAX_ENABLE_X64=0 uv run pytest -q -m acceptance tests/test_acceptance.py  # float32 pipeline
+uv run pytest -m acceptance -q                   # main-gated x64 acceptance tests
 uv run mkdocs build --strict                     # verify docs
 ```
 
 Run `uv run ruff format .` to apply formatting. The default pytest invocation excludes the
 `acceptance` marker through `pyproject.toml`. `.github/workflows/ci.yml` runs lint, format-check,
-the default tests, a main-gated acceptance job, strict docs, and a separate base-install check that
-verifies the visualization extra remains optional. `.github/workflows/docs.yml` builds pull
-requests and deploys the docs from `main`.
+the default tests, float32 regressions and acceptance tests on Ubuntu with Python 3.12, a
+main-gated x64 acceptance job, strict docs, and a separate base-install check that verifies the
+visualization extra remains optional. `.github/workflows/docs.yml` builds pull requests and deploys
+the docs from `main`.
 
 **Managing dependencies:** always go through **uv**, never hand-edit `pyproject.toml`'s dependency
 tables or `uv.lock`. Add a runtime dep with `uv add <pkg>`, a grouped dev/tooling dep with

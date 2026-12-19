@@ -256,12 +256,16 @@ macro-step. They exist only to reconstruct and score *this* macro-step. Two cons
 | `_dist(self, state, dt)`                 | recommended       | the distribution parameters - **one source** for sample and score    |
 | `sample_trace(self, state, *, dt, key)`  | yes               | draw the trace entries the pathwise replay consumes                  |
 | `replay(self, state, trace, *, dt, pathwise)` | yes          | the **single** source of the step's effect; also co-emits the trace  |
-| `logp(self, state, trace, dt)`           | yes               | log-density of the trace's action under `_dist(state, dt)`           |
+| `logp(self, state, trace, dt)`           | when scored       | log-density of the trace's action given the live state                |
 | `trace_from_state(self, state)`          | default provided  | read the trace back out of a state (override only for bespoke layout)|
 | `__call__`                               | **no** (derived)  | `sample_trace` then `replay(pathwise=True)`                          |
 
 The one per-instance knob is `score_by_default` (a static, keyword-only bool, default `True`):
 whether this step contributes its `logp` when a scoring driver is called with no `score=` override.
+Set `score_by_default=False` for a replay-only step that omits `logp`. Scoring can still replay that
+step while scoring other steps. Selecting a step without `logp`, including with `score='all'`,
+raises `NotImplementedError` before replay.
+
 Whether the step is *reparameterizable* is **not** a knob - it is intrinsic to the distribution and
 lives inside `replay`. The model always passes `pathwise = not scored`; a reparameterizable
 `replay` honours `pathwise=True` (recompute from the noise, live), a discrete `replay` ignores it

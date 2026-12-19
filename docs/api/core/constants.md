@@ -18,11 +18,11 @@ Importable from `jax_morph`. Present on every generated state.
 
 ## Physics fields
 
-Importable from `jax_morph.physics`. Added to the state by the physics steps that consume them; all
-are per-cell and heritable.
+Importable from `jax_morph.physics`. These per-cell fields are heritable unless noted.
 
 | Constant | Field | Notes |
 | --- | --- | --- |
+| `STRESS` | `stress` | Virial pressure from [`VirialStress`](../physics/mechanics/stress.md), recomputed each step and non-heritable. |
 | `GROWTH_RATE` | `growth_rate` | Per-cell radial growth rate, read by [`SaturatingCellGrowth`][cell-growth]. |
 | `DIVISION_RATE` | `division_rate` | Per-cell division propensity, read by [`Division`][birth-death]. |
 | `DEATH_RATE` | `death_rate` | Per-cell death propensity, read by [`Death`][birth-death]. |

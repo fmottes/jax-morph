@@ -6,10 +6,10 @@ import pytest
 
 import jax_morph as jxm
 from jax_morph.control import GeneNetworkConnectionist, NeuralODE
-from jax_morph.core.state import StateFieldSpec
 from jax_morph.physics import (
     DIVISION_RATE,
     GROWTH_RATE,
+    STRESS,
     BrownianDynamics,
     Division,
     FreeScreenedDiffusion,
@@ -21,12 +21,9 @@ from jax_morph.physics import (
 
 N_DIM, N_TYPES = 2, 2
 
-# These input specs must match the producing steps' write specs in name, shape, and heredity.
-CHEMICAL = StateFieldSpec('chemical', shape=(1,), heritable=False)
-STRESS = StateFieldSpec('stress', heritable=False)
-SECRETION = StateFieldSpec('secretion_rate', shape=(1,))
-_INPUTS = (CHEMICAL, STRESS)
-_OUTPUTS = (GROWTH_RATE, DIVISION_RATE, SECRETION)
+_DIFFUSION = FreeScreenedDiffusion(n_field_species=1, n_space_dim=N_DIM, diffusion=2.0)
+_INPUTS = (_DIFFUSION.field_spec, STRESS)
+_OUTPUTS = (GROWTH_RATE, DIVISION_RATE, _DIFFUSION.source_spec)
 
 
 def build_model(key, decision):
@@ -50,12 +47,7 @@ def build_model(key, decision):
     # Cells sense fields at mechanical equilibrium before the controller advances.
     steps = [
         MechanicalRelaxation(pot, max_steps=200, f_tol=1e-3),
-        FreeScreenedDiffusion(
-            n_field_species=1,
-            n_space_dim=N_DIM,
-            diffusion=2.0,
-            degradation=1.0,
-        ),
+        _DIFFUSION,
         VirialStress(pot),
         dec,
         SaturatingCellGrowth(max_radius=0.7),
@@ -88,7 +80,7 @@ def test_v1_acceptance(decision, key):
 
     def spread(m):
         traj = jxm.simulate(m, s0, n_steps=12, dt=0.1, key=key, history=True)
-        final_frame = jax.tree_util.tree_map(lambda x: x[-1], traj)
+        final_frame = traj.frame(-1)
         alive = final_frame.alive.astype(float)
         center = (final_frame.position * alive[:, None]).sum(0) / alive.sum()
         value = (((final_frame.position - center) ** 2).sum(1) * alive).sum()

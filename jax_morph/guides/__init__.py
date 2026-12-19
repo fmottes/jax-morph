@@ -7,6 +7,8 @@ from importlib.resources.abc import Traversable
 
 def _iter_guide_names(root: Traversable, prefix: str = '') -> Iterator[str]:
     for entry in root.iterdir():
+        if entry.name.startswith('.'):
+            continue
         if entry.is_dir():
             yield from _iter_guide_names(entry, f'{prefix}{entry.name}/')
         elif entry.is_file() and entry.name.endswith('.md'):

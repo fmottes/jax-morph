@@ -6,4 +6,8 @@
 
 ---
 
+::: jax_morph.physics.RelaxationOptions
+
+---
+
 ::: jax_morph.physics.relax_equilibrium

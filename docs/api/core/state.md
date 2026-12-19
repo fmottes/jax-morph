@@ -8,6 +8,8 @@
 ::: jax_morph.BaseState
     options:
         members:
+            - init_cells
+            - frame
             - set
             - update
             - deltas

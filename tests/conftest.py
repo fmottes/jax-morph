@@ -1,8 +1,11 @@
+import os
+
 import jax
 import numpy as np
 import pytest
 
-jax.config.update('jax_enable_x64', True)
+if 'JAX_ENABLE_X64' not in os.environ:
+    jax.config.update('jax_enable_x64', True)
 jax.config.update('jax_debug_nans', True)
 
 

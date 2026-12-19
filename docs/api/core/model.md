@@ -7,3 +7,4 @@ hide:
     options:
         members:
             - state_requires
+            - summary

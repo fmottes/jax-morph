@@ -22,8 +22,9 @@ ship as prefilled specs (`POSITION`, `RADIUS`, `CELLTYPE`, `ALIVE`, `TIME`).
 ### BaseState
 
 The generated state PyTree. `build_state_from_model(model)` returns and caches a [`BaseState`][state]
-subclass carrying the base fields plus every field the steps require. Updates are functional: `set`
-(one field), `update` (several fields), and `deltas` (a sparse dynamic-step increment).
+subclass carrying the base fields plus every field the steps require. Use `State.init_cells` to
+seed live cells from positions or `State.init_empty` to allocate an empty state. Use `set` for one
+field, `update` for several fields, and `deltas` for a sparse dynamic-step increment.
 
 ## Step
 
@@ -55,7 +56,8 @@ scorable density (`logp`).
 An ordered pipeline of steps with a *validated* field dataflow. Building a [`Model`][model] checks the
 steps' declarations for conflicts and synthesizes the exact state type they need. Calling it,
 `model(state, *, dt, key)`, advances one hybrid macro-step (the quasistatic -> dynamic -> discrete
-split). The forward pass is a pure sampler; scoring is a separate, private replay path.
+split). Use `model.summary()` to see each step's declared inputs, outputs and stochastic traces
+in execution order. Scoring replays the choices recorded during the forward pass.
 
 ## Simulation drivers
 
@@ -64,7 +66,21 @@ The top-level functions that run a model across many macro-steps.
 ### simulate
 
 [`simulate`][simulate] rolls a model out for `n_steps` of size `dt`, returning the final state or the
-complete history. The forward pass is a pure sampler and is pathwise-differentiable end to end.
+complete history. Use `history.frame(i)` to extract a state, with `0` for the initial state and
+`-1` for the final state. The forward pass supports pathwise differentiation.
+
+To tune mechanical relaxation, pass `solver_options=jxm.physics.RelaxationOptions(dt_max=0.05,
+cg_tol=1e-6)` to `MechanicalRelaxation` or `relax_equilibrium`. The FIRE time steps and mixing
+control the forward solve. The conjugate-gradient tolerance and iteration limit affect the
+implicit gradient.
+
+For mechanical relaxation, set `record_force_residual=True` on `MechanicalRelaxation` to record
+the maximum absolute force component at the end of each FIRE solve. With `history=True`, check
+`history.force_residual[..., 1:] <= f_tol` to identify converged solves. This slice skips the initial
+frame and works with batched histories. If the check fails, the implicit gradient may be inaccurate.
+The residual describes the quasistatic solve, before later phases update the state. For a standalone
+solve, request `return_residual=True` on
+`relax_equilibrium` to get the positions and the residual together.
 
 ### trajectory_logp and transition_logp
 
@@ -76,9 +92,12 @@ terms for a score-function gradient.
 ## Space
 
 The injectable boundary conditions, stored on the state as a `displacement` / `shift` pair and read
-by physics steps. [`free_space`][geometry] (unbounded) and `periodic(box)` are provided, and
-`neighbor_sum` is a dense pairwise-reduction combinator for building custom pairwise layers. Whether
-a given step is valid in a given space is the user's responsibility, not enforced.
+by physics steps. [`free_space`][geometry] (unbounded) and `periodic(box)` are provided. In a
+periodic box, the model wraps positions after applying the summed dynamic displacement. Division and
+mechanical relaxation also wrap positions as they move cells. Pairwise calculations use the
+minimum-image displacement. Custom steps that assign positions directly can use `state.shift` to
+apply a displacement in the chosen space. `neighbor_sum` is a dense pairwise-reduction combinator
+for building custom pairwise layers. Check each step's documentation for compatible spaces.
 
 ## Autodiff primitives
 

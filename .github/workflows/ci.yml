@@ -32,6 +32,14 @@ jobs:
       - name: Run tests
         run: uv run pytest -q
 
+      - name: Check low precision and full-pipeline gradients with x64 disabled
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        env:
+          JAX_ENABLE_X64: '0'
+        run: |
+          uv run pytest -q tests/test_precision.py
+          uv run pytest -q -m acceptance tests/test_acceptance.py
+
   test-coverage:
     runs-on: ubuntu-latest
     steps:
