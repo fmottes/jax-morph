@@ -13,7 +13,7 @@ import jax.numpy as jnp
 from ...core.ad_utils import gaussian_logp
 from ...core.state import POSITION, StateFieldSpec
 from ...core.step import StepType, StochasticStep
-from .potentials import NoForce, Potential
+from .potentials import NoForce, Potential, _mechanical_reads
 
 __all__ = ['BrownianDynamics', 'ActiveBrownianDynamics2D', 'ACTIVE_SPEED', 'ACTIVE_HEADING']
 
@@ -114,8 +114,8 @@ class BrownianDynamics(StochasticStep):
             )
 
     def state_reads(self):
-        """Reads positions (the drift), plus any state field the potential sources params from."""
-        return (POSITION, *self.potential.state_reads())
+        """Read cell geometry, the live-cell mask and potential inputs."""
+        return _mechanical_reads(self.potential)
 
     def state_writes(self):
         """Writes the position displacement (a dynamic delta)."""
@@ -291,8 +291,8 @@ class ActiveBrownianDynamics2D(StochasticStep):
             )
 
     def state_reads(self):
-        """Reads positions (drift), the per-cell speed and heading, and the potential's fields."""
-        return (POSITION, ACTIVE_SPEED, ACTIVE_HEADING, *self.potential.state_reads())
+        """Read mechanical inputs, the live-cell mask, speed and heading."""
+        return _mechanical_reads(self.potential, ACTIVE_SPEED, ACTIVE_HEADING)
 
     def state_writes(self):
         """Writes the position delta and the shared, persistent (heritable) heading angle."""

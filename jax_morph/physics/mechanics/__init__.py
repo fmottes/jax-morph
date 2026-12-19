@@ -17,8 +17,8 @@ from .potentials import (
     Potential,
     SoftSphere,
 )
-from .relaxation import MechanicalRelaxation, relax_equilibrium
-from .stress import VirialStress
+from .relaxation import MechanicalRelaxation, RelaxationOptions, relax_equilibrium
+from .stress import STRESS, VirialStress
 
 __all__ = [
     'Potential',
@@ -31,9 +31,11 @@ __all__ = [
     'LennardJones',
     'relax_equilibrium',
     'MechanicalRelaxation',
+    'RelaxationOptions',
     'BrownianDynamics',
     'ActiveBrownianDynamics2D',
     'ACTIVE_SPEED',
     'ACTIVE_HEADING',
+    'STRESS',
     'VirialStress',
 ]

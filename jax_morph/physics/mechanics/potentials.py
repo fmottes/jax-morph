@@ -13,7 +13,7 @@ import jax.numpy as jnp
 
 from ...core.ad_utils import safe_divide, safe_norm
 from ...core.geometry import neighbor_sum, pairwise_displacements
-from ...core.state import StateFieldSpec
+from ...core.state import ALIVE, POSITION, RADIUS, StateFieldSpec, merge_specs
 
 __all__ = [
     'Potential',
@@ -252,11 +252,13 @@ class PairwisePotential(Potential):
         Returns:
             Per-cell pressure array of shape ``(capacity,)``.
         """
+        d = state.n_space_dim
+        if d not in (1, 2, 3):
+            raise ValueError(f'Virial pressure requires spatial dimension 1, 2, or 3, got {d}.')
         r = safe_norm(pairwise_displacements(state.position, state.displacement), axis=-1)
         du = jax.grad(self.pair_energy, argnums=0)  # dU/dr, elementwise
         du_dr = jax.vmap(jax.vmap(du))(r, *self.pair_params(state))
         virial = neighbor_sum(r * du_dr, state.alive)  # sum_j r_ij (dU/dr)(r_ij)
-        d = state.n_space_dim
         if d == 1:
             volume = 2.0 * state.radius  # a 1-ball is an interval of length 2r
         elif d == 2:
@@ -264,6 +266,14 @@ class PairwisePotential(Potential):
         else:  # d == 3
             volume = 4.0 / 3.0 * jnp.pi * state.radius**3  # sphere volume
         return safe_divide(-virial, 2.0 * d * volume) * state.alive.astype(r.dtype)
+
+
+def _mechanical_reads(potential, *extra):
+    """Combine geometry and potential-specific inputs for mechanical steps."""
+    geometry = (
+        (POSITION, RADIUS, ALIVE) if isinstance(potential, PairwisePotential) else (POSITION, ALIVE)
+    )
+    return tuple(merge_specs(geometry, potential.state_reads(), extra).values())
 
 
 class Morse(PairwisePotential):

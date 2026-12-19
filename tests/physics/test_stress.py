@@ -71,3 +71,17 @@ def test_stress_is_differentiable_through_a_traced_potential_param():
 
     g = jax.grad(loss)(jnp.array(3.0))
     assert np.isfinite(float(g)) and float(g) != 0.0
+
+
+def test_periodic_float32_stress_rollout_with_x64_enabled():
+    with jax.enable_x64(True):
+        model = jxm.Model([VirialStress(Morse())])
+        state = build_state_from_model(model).init_cells(
+            position=[[0.0, 0.0], [2.5, 0.0]], radius=0.5, space=jxm.geometry.periodic(3.3)
+        )
+        state = jax.tree.map(
+            lambda x: x.astype(jnp.float32) if x.dtype == jnp.float64 else x, state
+        )
+        final = jxm.simulate(model, state, 2)
+        assert final.stress.dtype == jnp.float32
+        assert jnp.all(final.stress > 0.0)

@@ -5,11 +5,13 @@ step can sense the local mechanical load. The pressure itself is computed by the
 (``PairwisePotential.virial_pressure``); this step only exposes it as a state field each macro-step.
 """
 
-from ...core.state import ALIVE, POSITION, RADIUS, StateFieldSpec
+from ...core.state import StateFieldSpec
 from ...core.step import SimulationStep, StepType
-from .potentials import PairwisePotential
+from .potentials import PairwisePotential, _mechanical_reads
 
-__all__ = ['VirialStress']
+__all__ = ['STRESS', 'VirialStress']
+
+STRESS = StateFieldSpec('stress', heritable=False)
 
 
 class VirialStress(SimulationStep):
@@ -38,11 +40,11 @@ class VirialStress(SimulationStep):
 
     def state_reads(self):
         """Reads positions, radii, the alive mask, and any field the potential sources params from."""
-        return (POSITION, RADIUS, ALIVE, *self.potential.state_reads())
+        return _mechanical_reads(self.potential)
 
     def state_writes(self):
         """Writes the per-cell ``stress`` field (a transient sensing quantity)."""
-        return (StateFieldSpec('stress', heritable=False),)
+        return (STRESS,)
 
     def __call__(self, state, *, dt, key):
         """Set ``stress`` to the potential's per-cell virial pressure.
@@ -55,4 +57,4 @@ class VirialStress(SimulationStep):
         Returns:
             State with ``stress`` set to an array of shape ``(capacity,)``.
         """
-        return state.set('stress', self.potential.virial_pressure(state))
+        return state.set(STRESS.name, self.potential.virial_pressure(state))
