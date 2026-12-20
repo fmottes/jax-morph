@@ -16,7 +16,12 @@ import jax.numpy as jnp
 from jax.scipy.sparse.linalg import cg
 
 from ...core.ad_utils import safe_norm
-from ...core.geometry import _periodic_box_key, _shift_selected, pairwise_displacements
+from ...core.geometry import (
+    _periodic_box_key,
+    _shift_selected,
+    neighbor_displacements,
+    pairwise_displacements,
+)
 from ...core.state import POSITION, StateFieldSpec
 from ...core.step import SimulationStep, StepType
 from .potentials import NoForce, PairwisePotential, Potential, _mechanical_reads
@@ -85,10 +90,27 @@ def _fire_to_tol(
     """Run FIRE up to the force tolerance and optionally report the final residual."""
     dt_start, dt_max = options.dt_start, options.dt_max
     alpha_start = options.alpha_start
-    grad_fn = jax.grad(lambda x: potential.total_energy(x, state))
+    config = potential.neighbors if isinstance(potential, PairwisePotential) else None
+
+    def force(x, cache):
+        if config is None:
+            return -_grad_x(potential, state, x), None
+        skin = config.dr_threshold
+
+        def build():
+            return x, potential._build_neighbors(x, state, skin)
+
+        if cache is None or not skin:
+            cache = build()
+        else:
+            # Liveness and radii are constant throughout a single FIRE solve.
+            motion = state.displacement(x, cache[0])
+            moved = jnp.sum(motion**2, axis=-1) >= (skin / 2) ** 2
+            cache = jax.lax.cond(jnp.any(state.alive & moved), build, lambda: cache)
+        return -_grad_x(potential, state, x, cache[1]), cache
 
     def body(c):
-        x, v, f, dt, alpha, n_pos, i = c
+        x, v, f, dt, alpha, n_pos, i, cache = c
         uphill = jnp.vdot(f, v) <= 0.0
         n_pos = jnp.where(uphill, 0, n_pos + 1)
         can_inc = (~uphill) & (n_pos > n_min)
@@ -98,19 +120,19 @@ def _fire_to_tol(
         fnorm = jnp.sqrt(jnp.sum(f * f)) + 1e-30
         v = (1.0 - alpha) * v + alpha * (f / fnorm) * jnp.sqrt(jnp.sum(v * v))
         x = _shift_selected(state.shift, x, dt * v, state.alive)
-        return (x, v, -grad_fn(x), dt, alpha, n_pos, i + 1)
+        f, cache = force(x, cache)
+        return (x, v, f, dt, alpha, n_pos, i + 1, cache)
 
     def cond(c):
         f, i = c[2], c[6]
         return (i < max_steps) & (jnp.max(jnp.abs(f)) > f_tol)
 
-    # Carry the force through the loop so the O(N^2) gradient is evaluated once per FIRE step: body
-    # computes it at the new position for the next iteration, and cond tests that carried force.
-    # (Recomputing the gradient inside cond would double the force evaluations per step.)
-    x0 = state.position
-    init = (x0, jnp.zeros_like(x0), -grad_fn(x0), dt_start, alpha_start, 0, 0)
-    positions, _, force, _, _, _, _ = jax.lax.while_loop(cond, body, init)
-    residual = jnp.max(jnp.abs(force)) if return_residual else None
+    # Carry the force so the stopping test never repeats a gradient evaluation.
+    x0 = state.position if config is None else potential._check_neighbors(state.position, state)
+    f0, cache = force(x0, None)
+    init = (x0, jnp.zeros_like(x0), f0, dt_start, alpha_start, 0, 0, cache)
+    positions, _, final_force, *_ = jax.lax.while_loop(cond, body, init)
+    residual = jnp.max(jnp.abs(final_force)) if return_residual else None
     return positions, residual
 
 
@@ -132,9 +154,15 @@ def _rigid_body_modes(x_star, alive, *, include_rotations=True, rotation_axes=No
     a = alive.astype(x_star.dtype)[:, None]  # (N, 1)
     d = x_star.shape[1]
     modes = [jnp.zeros_like(x_star).at[:, c].set(1.0) * a for c in range(d)]  # translations
+    rotation_tol = 1e-20
     if include_rotations:
         n_alive = jnp.maximum(_group_sum(a, groups), 1.0)
         centered = (x_star - _group_sum(x_star * a, groups) / n_alive) * a
+        if rotation_axes is not None and d >= 3:
+            # A straight chain along a winding axis has no rotation about that
+            # axis. Never normalize frame roundoff into a spurious unit mode.
+            scale = _group_sum(jnp.sum(centered**2, axis=-1, keepdims=True), groups)
+            rotation_tol = jnp.maximum(rotation_tol, scale * (8 * jnp.finfo(x_star.dtype).eps) ** 2)
         for p in range(d):  # one infinitesimal generator per coordinate plane
             for q in range(p + 1, d):
                 w = (
@@ -149,25 +177,27 @@ def _rigid_body_modes(x_star, alive, *, include_rotations=True, rotation_axes=No
                     w = jnp.where(valid[:, None], w, 0.0)
                 modes.append(w * a)
     basis = []  # Gram-Schmidt with safe normalization (a degenerate mode becomes exactly zero)
-    for m in modes:
+    for i, m in enumerate(modes):
         for e in basis:
             m = m - _group_sum(jnp.sum(m * e, axis=-1, keepdims=True), groups) * e
         sq = _group_sum(jnp.sum(m * m, axis=-1, keepdims=True), groups)
-        keep = sq > 1e-20
+        keep = sq > (1e-20 if i < d else rotation_tol)
         basis.append(jnp.where(keep, m / jnp.sqrt(jnp.where(keep, sq, 1.0)), 0.0))
     return basis
 
 
-def _force_bearing_pairs(potential, state, distances):
+def _force_bearing_pairs(potential, state, distances, idx=None):
     """Find live pairs that contribute a radial force or stiffness at this configuration."""
     radial_slope = jax.grad(potential.pair_energy, argnums=0)
 
     def radial_derivatives(distance, *params):
         return jax.jvp(lambda r: radial_slope(r, *params), (distance,), (jnp.ones_like(distance),))
 
-    slope, stiffness = jax.vmap(jax.vmap(radial_derivatives))(
-        distances, *potential.pair_params(state)
-    )
+    params = potential.pair_params(state) if idx is None else potential._indexed_params(state, idx)
+    slope, stiffness = jax.vmap(jax.vmap(radial_derivatives))(distances, *params)
+    if idx is not None:
+        # Sparse evaluation is restricted to symmetric built-in interactions.
+        return (idx != len(idx)) & ((slope != 0) | (stiffness != 0))
     # The energy uses half the sum of both directions. Opposite terms can cancel exactly.
     active = ((slope + slope.T) != 0) | ((stiffness + stiffness.T) != 0)
     live_pairs = state.alive[:, None] & state.alive[None, :]
@@ -199,6 +229,40 @@ def _unwrap_periodic_components(alive, active, image_difference):
     return jnp.maximum(groups, 0), images
 
 
+def _unwrap_neighbors(idx, active, image_difference):
+    """Traverse sparse components with a queue, assigning each live edge endpoint once."""
+    n, _, d = image_difference.shape
+    groups = jnp.full(n, -1, jnp.int32)
+    images = jnp.zeros((n, d), jnp.int32)
+    queue = jnp.empty(n, jnp.int32)
+
+    def remaining(carry):
+        seed, head, tail, *_ = carry
+        return (head < tail) | (seed < n)
+
+    def visit(carry):
+        seed, head, tail, queue, groups, images = carry
+        queued = head < tail
+        i = jnp.where(queued, queue[head], seed)
+        # A seed already reached from a previous component has no unseen edges.
+        group = jnp.where(groups[i] < 0, i, groups[i])
+        groups = groups.at[i].set(group)
+        js = idx[i]
+        new = active[i] & (groups[js] < 0)
+        dest = jnp.where(new, js, n)
+        groups = groups.at[dest].set(group, mode='drop')
+        images = images.at[dest].set(images[i] - image_difference[i], mode='drop')
+        end = tail + jnp.cumsum(new, dtype=jnp.int32)
+        queue = queue.at[jnp.where(new, end - 1, n)].set(js, mode='drop')
+        return seed + ~queued, head + queued, end[-1], queue, groups, images
+
+    zero = jnp.int32(0)
+    *_, groups, images = jax.lax.while_loop(
+        remaining, visit, (zero, zero, zero, queue, groups, images)
+    )
+    return groups, images
+
+
 def _winding_frame(winding, box, groups):
     """Find the coordinate directions orthogonal to a component's winding vectors."""
     n_cells, _, n_space_dim = winding.shape
@@ -226,7 +290,7 @@ def _winding_frame(winding, box, groups):
     return frame, available
 
 
-def _equilibrium_modes(potential, state, positions):
+def _equilibrium_modes(potential, state, positions, idx=None):
     """Find rigid-body modes in free space or in periodic interaction components."""
     alive = state.alive
     periodic_key = _periodic_box_key(state.displacement, state.shift)
@@ -235,19 +299,29 @@ def _equilibrium_modes(potential, state, positions):
     if type(potential).total_energy is not PairwisePotential.total_energy:
         return _rigid_body_modes(positions, alive, include_rotations=False), None
 
-    displacement = pairwise_displacements(positions, state.displacement)
-    active = _force_bearing_pairs(potential, state, safe_norm(displacement))
+    if idx is None:
+        displacement = pairwise_displacements(positions, state.displacement)
+        sources = positions[None, :, :]
+    else:
+        displacement = neighbor_displacements(positions, state.displacement, idx)
+        sources = positions[jnp.where(idx == len(idx), 0, idx)]
+    active = _force_bearing_pairs(potential, state, safe_norm(displacement), idx)
     box, _ = periodic_key
     box = jnp.asarray(box, dtype=displacement.dtype)
-    raw = positions[:, None, :] - positions[None, :, :]
+    raw = positions[:, None, :] - sources
     image_difference = jnp.round((displacement - raw) / box).astype(jnp.int32)
-    groups, images = _unwrap_periodic_components(alive, active, image_difference)
+    if idx is None:
+        groups, images = _unwrap_periodic_components(alive, active, image_difference)
+        source_images = images[None, :, :]
+    else:
+        groups, images = _unwrap_neighbors(idx, active, image_difference)
+        source_images = images[jnp.where(idx == len(idx), 0, idx)]
     chart = (
         positions - positions[groups] + images.astype(positions.dtype) * box.astype(positions.dtype)
     )
 
     # A rotation preserves the interacting distances if it fixes all winding vectors.
-    winding = images[:, None, :] - images[None, :, :] - image_difference
+    winding = images[:, None, :] - source_images - image_difference
     winding = jnp.where(active[..., None], winding, 0)
     frame, rotation_axes = _winding_frame(winding, box, groups)
     if frame is not None:
@@ -272,8 +346,10 @@ def _project(v, alive, basis, groups=None):
     return v
 
 
-def _grad_x(potential, state, x):
+def _grad_x(potential, state, x, idx=None):
     """Position gradient ``grad_x U`` at fixed params/state (its root is the equilibrium x*)."""
+    if idx is not None:
+        return jax.grad(lambda xx: potential._indexed_energy(xx, state, idx))(x)
     return jax.grad(lambda xx: potential.total_energy(xx, state))(x)
 
 
@@ -300,9 +376,13 @@ def _relax_bwd(max_steps, f_tol, ridge, return_residual, options, res, cotangent
     potential, state = params
     alive = state.alive
 
-    basis, groups = _equilibrium_modes(potential, state, x_star)
+    # Rebuild once at the equilibrium to avoid saving an (N, K) list per rollout step.
+    idx = None
+    if isinstance(potential, PairwisePotential) and potential.neighbors is not None:
+        idx = potential._build_neighbors(x_star, state)
+    basis, groups = _equilibrium_modes(potential, state, x_star, idx)
     project = lambda v: _project(v, alive, basis, groups)
-    hess = lambda v: jax.jvp(lambda x: _grad_x(*params, x), (x_star,), (v,))[1]
+    hess = lambda v: jax.jvp(lambda x: _grad_x(*params, x, idx), (x_star,), (v,))[1]
 
     def op(v):
         vp = project(v)
@@ -315,7 +395,7 @@ def _relax_bwd(max_steps, f_tol, ridge, return_residual, options, res, cotangent
     # dL/dparams = -u^T d(grad_x U)/dparams = the vjp of grad_x U wrt params applied to -u. Since
     # params is (potential, state), this returns cotangents for BOTH the potential's parameters and
     # the incoming state (radii -> sigma, ...); non-float leaves (alive, callables) get float0.
-    _, vjp_params = jax.vjp(lambda p: _grad_x(*p, x_star), params)
+    _, vjp_params = jax.vjp(lambda p: _grad_x(*p, x_star, idx), params)
     (g_params,) = vjp_params(-u)
     return (g_params,)
 

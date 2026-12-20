@@ -1,3 +1,7 @@
+All five built-in pair potentials accept `neighbors=config` to search for nearby cells.
+The default `neighbors=None` checks every pair. Custom subclasses use the dense calculation.
+See [Neighbor Lists](../../../neighbors.md) for examples and settings.
+
 ::: jax_morph.physics.Potential
     options:
         members:
@@ -21,6 +25,7 @@
             - pair_energy
             - pair_params
             - mix
+            - mix_pair
             - state_reads
             - total_energy
             - virial_pressure

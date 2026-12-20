@@ -12,7 +12,14 @@ import jax
 import jax.numpy as jnp
 
 from ...core.ad_utils import safe_divide, safe_norm
-from ...core.geometry import neighbor_sum, pairwise_displacements
+from ...core.geometry import (
+    NeighborConfig,
+    _neighbor_indices,
+    neighbor_displacements,
+    neighbor_reduce,
+    neighbor_sum,
+    pairwise_displacements,
+)
 from ...core.state import ALIVE, POSITION, RADIUS, StateFieldSpec, merge_specs
 
 __all__ = [
@@ -131,14 +138,20 @@ class PairwisePotential(Potential):
     Implement the elementwise ``pair_energy`` and the per-pair ``pair_params`` (a tuple of (N, N)
     arrays); ``total_energy``, ``forces``, and per-cell virial ``virial_pressure`` come for free - the
     standard way to add a soft-matter interaction (harmonic, Lennard-Jones, Hertzian, ...).
-    Reductions go through ``neighbor_sum`` (the sparse seam), which masks self-pairs and dead cells.
+    Built-in potentials accept keyword-only ``neighbors`` for finite-range spatial searches.
+    The default ``None`` preserves dense evaluation, including custom mixing and parameter rules.
 
     Methods:
         pair_energy: Evaluate an elementwise energy for each pair separation.
         pair_params: Construct per-pair parameter matrices from a state.
         mix: Convert one per-cell coupling into a symmetric pair coupling.
+        mix_pair: Combine the two coupling values for each pair.
         virial_pressure: Evaluate per-cell virial pressure.
     """
+
+    neighbors: NeighborConfig | None = eqx.field(
+        static=True, default=None, kw_only=True, metadata={'jax_morph_omit_none': True}
+    )
 
     def pair_energy(self, r, *params):
         """Evaluate elementwise pair energy at a separation.
@@ -183,7 +196,22 @@ class PairwisePotential(Potential):
         Returns:
             Symmetric pair coupling array of shape ``(capacity, capacity)``.
         """
-        return 0.5 * (v[:, None] + v[None, :])
+        return self.mix_pair(v[:, None], v[None, :])
+
+    def mix_pair(self, vi, vj):
+        """Combine couplings by arithmetic mean.
+
+        Overriding this rule changes dense mixing for custom subclasses.
+        Sparse evaluation remains limited to the built-in potentials.
+
+        Args:
+            vi: Couplings for the first cells.
+            vj: Broadcastable couplings for the second cells.
+
+        Returns:
+            Pair couplings with the broadcast shape.
+        """
+        return 0.5 * (vi + vj)
 
     def _couplings(self):
         """This potential's tunable coupling params, in declaration order (default: none)."""
@@ -209,6 +237,11 @@ class PairwisePotential(Potential):
 
     def __check_init__(self):
         """Validate couplings (a shared scalar or a per-cell scalar spec) and subclass config."""
+        if self.neighbors is not None:
+            if not isinstance(self.neighbors, NeighborConfig):
+                raise TypeError('neighbors must be a NeighborConfig or None')
+            if type(self) not in (Morse, SoftSphere, Hertzian, Harmonic, LennardJones):
+                raise TypeError('Neighbor lists are supported only for built-in pair potentials')
         for c in self._couplings():
             if isinstance(c, StateFieldSpec):
                 if c.shape != ():
@@ -225,6 +258,42 @@ class PairwisePotential(Potential):
                 )
         self._check_config()
 
+    def _check_neighbors(self, positions, state):
+        """Check the absolute bound against live radii, independently of the skin."""
+        radius = jnp.max(jnp.where(state.alive, state.radius, 0), initial=0)
+        required = 2 * radius * getattr(self, 'r_cutoff_frac', 1.0)
+        # A higher-precision cutoff factor cannot recover precision lost in the radii.
+        tolerance = 4 * jnp.finfo(jnp.result_type(state.radius, 1.0)).eps
+        return eqx.error_if(
+            positions,
+            required > self.neighbors.r_cutoff * (1 + tolerance),
+            'Neighbor r_cutoff is too small for the live radii and potential range',
+        )
+
+    def _build_neighbors(self, positions, state, skin=0.0):
+        """Build candidates for an already validated interaction range."""
+        return _neighbor_indices(positions, state, self.neighbors, skin)
+
+    def _indexed_params(self, state, idx):
+        """All built-ins take sigma followed by their declared couplings in order."""
+        valid = idx != len(idx)
+        j = jnp.where(valid, idx, 0)
+        sigma = jnp.where(valid, state.radius[:, None] + state.radius[j], 0)
+
+        def coupling(param):
+            if isinstance(param, StateFieldSpec):
+                v = state[param.name]
+                return jnp.where(valid, self.mix_pair(v[:, None], v[j]), 0)
+            return jnp.broadcast_to(jnp.asarray(param), idx.shape)
+
+        return sigma, *map(coupling, self._couplings())
+
+    def _indexed_energy(self, positions, state, idx):
+        """Evaluate a fixed interaction graph at live positions and parameters."""
+        r = safe_norm(neighbor_displacements(positions, state.displacement, idx))
+        u = self.pair_energy(r, *self._indexed_params(state, idx))
+        return 0.5 * jnp.sum(neighbor_reduce(u, idx))
+
     def total_energy(self, positions, state):
         """Sum pair energy over live, non-self pairs, counting each pair once.
 
@@ -235,6 +304,9 @@ class PairwisePotential(Potential):
         Returns:
             Scalar total pair energy.
         """
+        if self.neighbors is not None:
+            positions = self._check_neighbors(positions, state)
+            return self._indexed_energy(positions, state, self._build_neighbors(positions, state))
         r = safe_norm(pairwise_displacements(positions, state.displacement), axis=-1)
         u = jax.vmap(jax.vmap(self.pair_energy))(r, *self.pair_params(state))
         return 0.5 * jnp.sum(neighbor_sum(u, state.alive))
@@ -255,10 +327,15 @@ class PairwisePotential(Potential):
         d = state.n_space_dim
         if d not in (1, 2, 3):
             raise ValueError(f'Virial pressure requires spatial dimension 1, 2, or 3, got {d}.')
-        r = safe_norm(pairwise_displacements(state.position, state.displacement), axis=-1)
-        du = jax.grad(self.pair_energy, argnums=0)  # dU/dr, elementwise
-        du_dr = jax.vmap(jax.vmap(du))(r, *self.pair_params(state))
-        virial = neighbor_sum(r * du_dr, state.alive)  # sum_j r_ij (dU/dr)(r_ij)
+        du = jax.vmap(jax.vmap(jax.grad(self.pair_energy, argnums=0)))
+        if self.neighbors is None:
+            r = safe_norm(pairwise_displacements(state.position, state.displacement))
+            virial = neighbor_sum(r * du(r, *self.pair_params(state)), state.alive)
+        else:
+            positions = self._check_neighbors(state.position, state)
+            idx = self._build_neighbors(positions, state)
+            r = safe_norm(neighbor_displacements(positions, state.displacement, idx))
+            virial = neighbor_reduce(r * du(r, *self._indexed_params(state, idx)), idx)
         if d == 1:
             volume = 2.0 * state.radius  # a 1-ball is an interval of length 2r
         elif d == 2:

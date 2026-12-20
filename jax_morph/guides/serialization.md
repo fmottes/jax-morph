@@ -20,6 +20,9 @@ callables. The file supplies only ordinary-field `jax.Array` leaves and ordinary
 `bool`, `int`, `float`, and `complex` leaves. Python scalar categories are restored exactly: they
 remain filtered/static under Equinox, while array parameters remain arrays and optimizable.
 `eqx.field(static=True)` values are structure, not checkpoint payload; they must match the template.
+Dense pair potentials retain their original checkpoint signatures. For sparse potentials,
+use the same `neighbors` configuration in the template. Neighbor indices are never saved.
+
 For relaxation checkpoints written before force residual recording was available, use a template
 with `record_force_residual=False`, the default. This applies to subclasses as well. Static fields
 declared by the subclass still need to match. The default `RelaxationOptions()` also preserves

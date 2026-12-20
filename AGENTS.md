@@ -50,7 +50,7 @@ uv sync --all-extras --group dev --group docs --group notebook   # set up the en
 uv run ruff check .                              # lint
 uv run ruff format --check .                     # verify formatting
 uv run pytest -q                                 # default suite; x64 + debug_nans enabled
-JAX_ENABLE_X64=0 uv run pytest -q tests/test_precision.py  # low-precision regressions
+JAX_ENABLE_X64=0 uv run pytest -q tests/test_precision.py tests/core/test_neighbors.py tests/physics/test_sparse_mechanics.py
 JAX_ENABLE_X64=0 uv run pytest -q -m acceptance tests/test_acceptance.py  # float32 pipeline
 uv run pytest -m acceptance -q                   # main-gated x64 acceptance tests
 uv run mkdocs build --strict                     # verify docs
@@ -89,6 +89,9 @@ with `uv add --optional <extra> <pkg>`; remove with `uv remove [...] <pkg>`. Thi
 - **State-field coupling:** steps declare all inputs with `state_reads()`, persistent outputs with
   `state_writes()`, and ephemeral stochastic records with `trace_writes()`. Reuse the canonical
   base specs (`POSITION`, `RADIUS`, `CELLTYPE`, `ALIVE`, `TIME`) instead of redeclaring them.
+- **Neighbor lists:** built-in pair potentials default to dense evaluation. Opt in with
+  `neighbors=jxm.geometry.NeighborConfig(...)`. Keep sparse indices local to the calculation,
+  validate the range against live radii, and never silently truncate an interaction list.
 - **Dynamic output:** return `state.deltas(...)` containing only this step's increment over `dt`.
   Untouched fields stay `None`; dynamic trace fields must have default zero.
 - **Eligibility-trace naming:** when a stochastic step's action applies only to a subset of cells

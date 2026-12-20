@@ -896,3 +896,16 @@ def test_relaxation_integer_option_matches_float_template_and_legacy_file(tmp_pa
     assert ser.load_model(path, step(0.0)).solver_options.alpha_start == 0.0
     with pytest.raises(ser.PersistenceError, match='model structure mismatch'):
         ser.load_model(path, step(0.5))
+
+
+def test_neighbor_config_checkpoint_compatibility(tmp_path):
+    signature, _, _ = ser._model_signature(Morse())
+    assert signature['tree']['auxiliary']['items'] == [{'kind': 'equinox_missing'}]
+    config = jxm.geometry.NeighborConfig(3, 8, 0.1, 4)
+    path = tmp_path / 'neighbors.jxm'
+    ser.save_model(path, Morse(2.0, neighbors=config))
+    restored = ser.load_model(path, Morse(neighbors=config))
+    assert restored.epsilon == 2.0 and restored.neighbors == config
+    for other in (None, jxm.geometry.NeighborConfig(3, 9, 0.1, 4)):
+        with pytest.raises(ser.PersistenceError, match='model structure mismatch'):
+            ser.load_model(path, Morse(neighbors=other))

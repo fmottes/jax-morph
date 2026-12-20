@@ -528,9 +528,12 @@ def _encode_tree_auxiliary(auxiliary: object, node_type: object) -> dict[str, ob
                         for index, (field, value) in enumerate(
                             zip(static_fields, auxiliary[1:], strict=True), start=1
                         )
-                        # Keep default relaxation signatures compatible with older checkpoints.
+                        # Preserve older signatures when new static options are disabled.
+                        # Auxiliary values are positional. A second omit-none field
+                        # on the same node would need names to avoid collisions.
                         if not (
-                            (index == flag_slot and value is False)
+                            (value is None and field.metadata.get('jax_morph_omit_none'))
+                            or (index == flag_slot and value is False)
                             or (
                                 flag_slot is not None
                                 and field.name == 'solver_options'
