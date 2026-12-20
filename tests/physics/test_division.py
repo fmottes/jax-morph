@@ -37,7 +37,7 @@ def _divide_state(capacity, n_seed, *, n_space_dim=2):
     )
 
 
-def test_division_creates_volume_conserving_touching_daughter(key):
+def test_division_conserves_volume_and_records_touching_daughter(key):
     s = _divide_state(capacity=4, n_seed=1)
     s = s.set('division_rate', s.division_rate.at[0].set(50.0))  # large hazard -> p ~ 1
     s2 = Division(n_space_dim=2)(s, dt=1.0, key=key)  # p = 1 - exp(-50) ~ 1
@@ -47,6 +47,13 @@ def test_division_creates_volume_conserving_touching_daughter(key):
     assert np.allclose(np.asarray(s2.radius)[idx], 0.5 * m, atol=1e-6)  # volume-conserving radius
     d = float(jnp.linalg.norm(s2.position[idx[0]] - s2.position[idx[1]]))
     assert np.isclose(d, 2 * 0.5 * m, atol=1e-5)  # centers 2r' apart (touching)
+
+    born, mother = np.asarray(s2.born), np.asarray(s2.mother)
+    assert int(born.sum()) == 1  # exactly one new daughter
+    daughter = idx[1]
+    assert born[daughter] == 1.0
+    assert mother[daughter] == 0  # its parent is slot 0
+    assert born[0] == 0.0 and mother[0] == -1  # the mother is not "born"; carries the sentinel
 
 
 def test_periodic_division_wraps_both_directions_in_replay():
@@ -105,21 +112,22 @@ def test_division_is_dt_consistent(key):
     lam, big = 0.5, 4096
     s = _divide_state(capacity=2 * big, n_seed=big)
     s = s.set('division_rate', jnp.full((2 * big,), lam))
+    divide = eqx.filter_jit(Division(n_space_dim=2))
     for dt in (0.1, 0.2):
-        s_dt = Division(n_space_dim=2)(s, dt=dt, key=key)
+        s_dt = divide(s, dt=jnp.asarray(dt), key=key)
         frac = (int(s_dt.alive.sum()) - big) / big
         assert np.isclose(frac, 1.0 - np.exp(-lam * dt), atol=0.03)  # dt-consistent hazard
 
 
 def test_zero_division_rate_is_exactly_off(key):
     step = Division(n_space_dim=2)
-    s = _divide_state(capacity=8, n_seed=4)
-    s = s.set('division_rate', jnp.zeros((8,)))
+    s = _divide_state(capacity=4, n_seed=2)
+    s = s.set('division_rate', jnp.zeros_like(s.division_rate))
 
-    assert np.array_equal(np.asarray(step._dist(s, 1.0)), np.zeros((8,)))
+    np.testing.assert_array_equal(step._dist(s, 1.0), 0.0)
     out = step(s, dt=1.0, key=key)
     trace = step.trace_from_state(out)
-    assert np.array_equal(np.asarray(trace['divided']), np.zeros((8,)))
+    np.testing.assert_array_equal(trace['divided'], 0.0)
     assert float(step.logp(s, trace, 1.0)) == 0.0
 
 
@@ -127,7 +135,7 @@ def test_division_overflow_is_capped_and_recorded(key):
     # no free slots (capacity == n_seed) and both cells want to divide -> both dropped, recorded
     s = _divide_state(capacity=2, n_seed=2)
     s = s.set('division_rate', jnp.full((2,), 50.0))
-    s2 = Division(n_space_dim=2)(s, dt=1.0, key=key)
+    s2 = eqx.filter_jit(Division(n_space_dim=2))(s, dt=1.0, key=key)
     assert int(s2.alive.sum()) == 2  # capacity-capped: no new cells created
     assert float(s2.division_overflow) == 2.0  # both dropped divisions recorded, no crash
 
@@ -144,17 +152,6 @@ def test_division_placement_is_oriented(key):
     sep = np.asarray(s2.position[idx[0]] - s2.position[idx[1]])
     sep = sep / np.linalg.norm(sep)
     assert abs(sep[0]) > 0.99  # aligned with the x axis
-
-
-def test_division_records_born_and_mother(key):
-    s = _divide_state(capacity=4, n_seed=1)
-    s = s.set('division_rate', s.division_rate.at[0].set(50.0))
-    s2 = Division(n_space_dim=2)(s, dt=1.0, key=key)
-    born, mother = np.asarray(s2.born), np.asarray(s2.mother)
-    assert int(born.sum()) == 1  # exactly one new daughter
-    daughter = int(np.where(born > 0.5)[0][0])
-    assert mother[daughter] == 0  # its parent is slot 0
-    assert born[0] == 0.0 and mother[0] == -1  # the mother is not "born"; carries the sentinel
 
 
 def test_division_trace_round_trips(key):
@@ -189,7 +186,7 @@ def test_pathwise_gradient_reaches_the_hazard_rate(key):
     def loss(rate):
         return jnp.sum(step(s.set('division_rate', rate), dt=1.0, key=key).radius)
 
-    g = eqx.filter_grad(loss)(jnp.full((32,), 1.0))
+    g = eqx.filter_jit(eqx.filter_grad(loss))(jnp.full((32,), 1.0))
     # raising a cell's rate raises its shrink, so the gradient of summed radii is non-positive
     # everywhere and strictly negative for cells that divided (non-dividers/daughters contribute 0).
     assert float(jnp.max(g)) <= 1e-9

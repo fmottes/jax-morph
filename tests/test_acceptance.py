@@ -74,44 +74,28 @@ def test_v1_acceptance(decision, key):
         division_rate=s0.division_rate.at[:3].set(0.1),
     )
 
-    final = jxm.simulate(model, s0, n_steps=12, dt=0.1, key=key)
-    assert np.all(np.isfinite(np.asarray(final.position)))
-    assert int(final.alive.sum()) >= 3
-
-    def spread(m):
+    @eqx.filter_jit
+    def losses(m):
         traj = jxm.simulate(m, s0, n_steps=12, dt=0.1, key=key, history=True)
         final_frame = traj.frame(-1)
         alive = final_frame.alive.astype(float)
         center = (final_frame.position * alive[:, None]).sum(0) / alive.sum()
         value = (((final_frame.position - center) ** 2).sum(1) * alive).sum()
         logp = jxm.trajectory_logp(m, traj, 0.1).sum()
-        return value, logp
+        reinforce = -logp * jax.lax.stop_gradient(value)
+        return (value, reinforce), final_frame
 
-    def decision_grad_ok(gradient):
-        leaves = [
-            leaf for leaf in jax.tree_util.tree_leaves(gradient.steps[3]) if eqx.is_array(leaf)
-        ]
-        finite = all(np.all(np.isfinite(np.asarray(leaf))) for leaf in leaves)
-        nonzero = any(np.linalg.norm(np.asarray(leaf)) > 1e-8 for leaf in leaves)
-        return bool(leaves) and finite and nonzero
+    # Share one rollout and differentiate each estimator separately.
+    (value, _), backward, final = eqx.filter_vjp(losses, model, has_aux=True)
+    assert np.isfinite(final.position).all()
+    assert int(final.alive.sum()) >= 3
 
-    g_path = eqx.filter_grad(lambda m: spread(m)[0])(model)
-    path_leaves = [leaf for leaf in jax.tree_util.tree_leaves(g_path) if eqx.is_array(leaf)]
-    assert path_leaves and all(np.all(np.isfinite(np.asarray(leaf))) for leaf in path_leaves)
-    assert decision_grad_ok(g_path)
-
-    def reinforce_loss(m):
-        value, logp = spread(m)
-        return -logp * jax.lax.stop_gradient(value)
-
-    g_reinforce = eqx.filter_grad(reinforce_loss)(model)
-    reinforce_leaves = [
-        leaf for leaf in jax.tree_util.tree_leaves(g_reinforce) if eqx.is_array(leaf)
-    ]
-    assert reinforce_leaves and all(
-        np.all(np.isfinite(np.asarray(leaf))) for leaf in reinforce_leaves
-    )
-    assert decision_grad_ok(g_reinforce)
+    one, zero = jnp.ones_like(value), jnp.zeros_like(value)
+    for name, weights in [('pathwise', (one, zero)), ('reinforce', (zero, one))]:
+        (gradient,) = backward(weights)
+        assert all(np.isfinite(g).all() for g in jax.tree.leaves(gradient)), name
+        decision_grads = jax.tree.leaves(gradient.steps[3])
+        assert any(np.linalg.norm(g) > 1e-8 for g in decision_grads), name
 
 
 def test_pathwise_gradient_matches_finite_difference():
@@ -200,6 +184,7 @@ def test_reinforce_gradient_is_unbiased(key):
         )(model)
         return reward * gradient.steps[0].rate
 
-    estimate = float(jnp.mean(jax.vmap(estimator)(jax.random.split(key, 16384))))
+    estimates = eqx.filter_jit(jax.vmap(estimator))(jax.random.split(key, 16384))
+    estimate = float(jnp.mean(estimates))
     analytic = dt * np.exp(-lam0 * dt)
     assert np.isclose(estimate, analytic, atol=0.03)

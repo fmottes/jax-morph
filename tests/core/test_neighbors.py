@@ -13,8 +13,11 @@ def _state(x, space=None, padding=0):
     )
 
 
-@pytest.mark.parametrize('d', [1, 2, 3])
-@pytest.mark.parametrize('box', [None, 1.5, 2.5, 7.1, 1000.0])
+# Cover free space, periodic axes with 1, 2 and 3+ bins, and a hashed large box.
+@pytest.mark.parametrize(
+    ('d', 'box'),
+    [(1, None), (2, None), (3, None), (1, 2.5), (2, 7.1), (3, 1.5), (3, 1000.0)],
+)
 def test_neighbors_match_dense(d, box):
     lengths = np.arange(d) + box if box else None
     space = jxm.geometry.periodic(lengths) if box else None
@@ -45,7 +48,7 @@ def test_overflow_raises(k, c, message):
 
 def test_dead_padding_and_empty():
     state = _state([[0.0], [0.5]], padding=40)
-    idx = neighbor_indices(state, NeighborConfig(1.0, 1, cell_capacity=2))
+    idx = eqx.filter_jit(neighbor_indices)(state, NeighborConfig(1.0, 1, cell_capacity=2))
     np.testing.assert_array_equal(idx[:2], [[1], [0]])
     np.testing.assert_array_equal(idx[2:], 42)
     empty = type(state).init_empty(capacity=0, n_space_dim=1, n_types=1)

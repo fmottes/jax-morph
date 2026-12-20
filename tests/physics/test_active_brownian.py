@@ -16,9 +16,9 @@ from jax_morph.core.step import check_stochastic_step
 from jax_morph.physics.mechanics import ActiveBrownianDynamics2D, NoForce, SoftSphere
 
 
-def _abp(n_seed, *, capacity=None, v0=1.0, theta0=0.0, potential=None, **kw):
+def _abp(n_seed, *, capacity=None, v0=1.0, theta0=0.0, **kw):
     capacity = capacity or n_seed
-    step = ActiveBrownianDynamics2D(potential or SoftSphere(), n_space_dim=2, **kw)
+    step = ActiveBrownianDynamics2D(None, n_space_dim=2, **kw)
     s = jxm.build_state_from_model(step).init_empty(capacity=capacity, n_space_dim=2, n_types=1)
     s = s.update(
         alive=s.alive.at[:n_seed].set(True),
@@ -50,7 +50,7 @@ def test_heading_rotational_diffusion(key):
     # coincident cells, v0 = 0, and a zero-force potential (avoids a dense O(N^2) pairwise
     # computation at N=20000): the heading increment has var 2 D_r dt regardless of position.
     Dr, dt, N = 0.7, 0.3, 20000
-    step, s = _abp(N, v0=0.0, theta0=0.0, kT=0.0, rot_diffusion=Dr, potential=NoForce())
+    step, s = _abp(N, v0=0.0, theta0=0.0, kT=0.0, rot_diffusion=Dr)
     s2 = jxm.Model([step])(s, dt=dt, key=key)
     dtheta = np.asarray(s2.active_heading)[:N]  # theta0 = 0
     assert np.isclose(dtheta.var(), 2 * Dr * dt, rtol=0.05)
@@ -58,7 +58,7 @@ def test_heading_rotational_diffusion(key):
 
 
 def test_trace_round_trips(key):
-    step, s = _abp(4, capacity=8, v0=1.0, kT=0.1, rot_diffusion=0.5)
+    step, s = _abp(4, capacity=6, v0=1.0, kT=0.1, rot_diffusion=0.5)
     check_stochastic_step(step, s, dt=1.0, key=key)  # co-emits xi_t / dx / xi_r / dtheta
 
 
@@ -74,7 +74,7 @@ def test_logp_gradient_reaches_active_speed(key):
 def test_pathwise_gradient_reaches_the_rotational_rate(key):
     # grad(final heading spread) wrt rot_diffusion flows through the reparameterized heading increment.
     def spread(Dr):
-        step = ActiveBrownianDynamics2D(SoftSphere(), n_space_dim=2, kT=0.0, rot_diffusion=Dr)
+        step = ActiveBrownianDynamics2D(None, n_space_dim=2, kT=0.0, rot_diffusion=Dr)
         s = jxm.build_state_from_model(step).init_empty(capacity=64, n_space_dim=2, n_types=1)
         s = s.update(alive=s.alive.at[:64].set(True), radius=s.radius.at[:64].set(0.5))
         f = jxm.simulate(jxm.Model([step]), s, n_steps=3, dt=0.5, key=key)
@@ -120,7 +120,7 @@ def test_force_term_enters_the_drift(key):
             jnp.array([[0.0, 0.0], [0.6, 0.0]])
         ),  # overlap (dist < sigma=1)
     )
-    s2 = jxm.Model([step])(s, dt=0.1, key=key)
+    s2 = eqx.filter_jit(jxm.Model([step]))(s, dt=0.1, key=key)
     before = float(jnp.linalg.norm(s.position[0] - s.position[1]))
     after = float(jnp.linalg.norm(s2.position[0] - s2.position[1]))
     assert after > before  # repulsion pushed them apart along the force
@@ -135,9 +135,8 @@ def test_potential_none_defaults_to_no_force(key):
     # potential=None -> NoForce: a free active gas (self-propulsion + heading noise, no interaction).
     # Two overlapping cells with v0=0 and no noise feel no force, so nothing moves - unlike SoftSphere,
     # which would push them apart (test_force_term_enters_the_drift).
-    step = ActiveBrownianDynamics2D(None, n_space_dim=2, kT=0.0, rot_diffusion=0.0)
+    step, s = _abp(2, v0=0.0, kT=0.0, rot_diffusion=0.0)
     assert isinstance(step.potential, NoForce)
-    _, s = _abp(2, v0=0.0, kT=0.0, rot_diffusion=0.0, potential=NoForce())
     s = s.update(position=s.position.at[:2].set(jnp.array([[0.0, 0.0], [0.6, 0.0]])))  # overlap
-    s2 = jxm.Model([step])(s, dt=0.1, key=key)
+    s2 = eqx.filter_jit(jxm.Model([step]))(s, dt=0.1, key=key)
     assert np.allclose(np.asarray(s2.position), np.asarray(s.position))

@@ -5,6 +5,7 @@ masked pair - e.g. a dead-dead padded pair with ``sigma = 0`` in the sigma-relat
 rather than being silently masked. ``_padded_state`` builds exactly that padded configuration.
 """
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -331,7 +332,8 @@ def test_lennardjones_implicit_diff_separation_sensitivity():
         s2 = relax(s, dt=1.0, key=None)
         return jnp.linalg.norm(s2.position[0] - s2.position[1])
 
-    assert np.isclose(float(jax.grad(separation)(0.5)), 2.0, atol=0.05)
+    gradient = eqx.filter_jit(eqx.filter_grad(separation))(jnp.array(0.5))
+    assert np.isclose(float(gradient), 2.0, atol=0.05)
 
 
 # ---------------------------------------------------------------------------

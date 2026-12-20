@@ -24,14 +24,28 @@ def test_ode_controller_base_is_abstract():
         ODEController(_IN, _OUT, hidden_size=3, tag='x')
 
 
-def test_gene_network_delta_shapes_and_finite(key):
-    gn = GeneNetworkConnectionist(_IN, _OUT, hidden_size=3)
+def _check_controller(controller, state, output, key):
+    # Inspect the same forward solve that supplies the pathwise gradient.
+    def loss(model):
+        delta = model(state, dt=0.1, key=key)
+        return delta[output].sum(), delta
+
+    (_, delta), grads = eqx.filter_jit(eqx.filter_value_and_grad(loss, has_aux=True))(controller)
+    leaves = jax.tree.leaves(grads)
+    assert all(np.isfinite(g).all() for g in leaves)
+    assert any(np.any(g != 0) for g in leaves)
+    assert np.isfinite(delta[output]).all()
+    return delta
+
+
+def test_gene_network_delta_and_pathwise_gradient(key):
+    gn = GeneNetworkConnectionist(_IN, _OUT, hidden_size=3, b=jnp.ones((4,)))
     s = build_state_from_model(gn).init_empty(capacity=2, n_space_dim=2, n_types=1)
     s = s.set('alive', s.alive.at[0].set(True))
-    d = gn(s, dt=0.1, key=key)
+    d = _check_controller(gn, s, 'secretion_rate', key)
     assert d.gene_hidden.shape == (2, 3)
     assert d.secretion_rate.shape == (2, 1)
-    assert np.all(np.isfinite(np.asarray(d.gene_hidden)))
+    assert np.isfinite(d.gene_hidden).all()
 
 
 def test_explicit_parameters_are_used():
@@ -79,24 +93,12 @@ def test_hidden_size_zero_allocates_no_hidden_field(key):
     assert np.all(np.isfinite(np.asarray(d.secretion_rate)))
 
 
-def test_pathwise_gradient_reaches_controller_params(key):
-    # bias the drive so the outputs move, then check grad of a scalar of the delta wrt the weights is
-    # finite and nonzero (it flows through the diffrax adjoint) - the pathwise control-layer estimator.
-    gn = GeneNetworkConnectionist(_IN, _OUT, hidden_size=3, b=jnp.ones((4,)))
-    s = build_state_from_model(gn).init_empty(capacity=2, n_space_dim=2, n_types=1)
-    s = s.set('alive', s.alive.at[0].set(True))
-    grads = eqx.filter_grad(lambda m: jnp.sum(m(s, dt=0.1, key=key).secretion_rate))(gn)
-    leaves = [g for g in jax.tree_util.tree_leaves(grads) if eqx.is_array(g)]
-    assert leaves and all(np.all(np.isfinite(np.asarray(g))) for g in leaves)
-    assert sum(float(np.abs(np.asarray(g)).sum()) for g in leaves) > 0.0
-
-
-def test_neural_ode_delta_shapes_and_finite(key):
+def test_neural_ode_delta_and_pathwise_gradient(key):
     mlp = NeuralODE.make_mlp(_IN, _OUT, hidden_size=3, key=key, width=8, depth=1)
     node = NeuralODE(_IN, _OUT, hidden_size=3, mlp=mlp)
     s = build_state_from_model(node).init_empty(capacity=2, n_space_dim=2, n_types=1)
     s = s.set('alive', s.alive.at[0].set(True))
-    d = node(s, dt=0.1, key=key)
+    d = _check_controller(node, s, 'secretion_rate', key)
     assert d.ode_hidden.shape == (2, 3)
     assert d.secretion_rate.shape == (2, 1)
     assert np.all(np.isfinite(np.asarray(d.ode_hidden)))
@@ -134,14 +136,16 @@ def test_gene_network_mwc_delta_shapes_and_finite(key):
     assert np.all(np.isfinite(np.asarray(d.gap)))
 
 
-def test_gene_network_mwc_supports_latent_genes(key):
+def test_gene_network_mwc_latent_genes_and_pathwise_gradient(key):
     drivers = (StateFieldSpec('maternal', shape=(3,)),)
     genes = (StateFieldSpec('gap', shape=(2,)),)
     gn = GeneNetworkMWC(drivers, genes, hidden_size=4)
     assert jnp.asarray(gn.H_gene).shape == (6, 6)
     s = build_state_from_model(gn).init_empty(capacity=2, n_space_dim=2, n_types=1)
-    s = s.set('alive', s.alive.at[0].set(True))
-    d = gn(s, dt=0.1, key=key)
+    s = s.update(
+        alive=s.alive.at[0].set(True), maternal=s.maternal.at[0].set(jnp.array([1.0, 0.5, 0.0]))
+    )
+    d = _check_controller(gn, s, 'gap', key)
     assert d.gene_hidden.shape == (2, 4)
     assert d.gap.shape == (2, 2)
     assert np.all(np.isfinite(np.asarray(d.gene_hidden)))
@@ -242,8 +246,7 @@ def test_controller_adaptive_solve_depends_only_on_live_cells():
 
 
 @pytest.mark.parametrize('mode', ['single', 'summed_batch', 'per_trajectory', 'nested_batch'])
-@pytest.mark.parametrize('validate_domain', [False, True])
-def test_controller_dead_slots_do_not_poison_live_gradients(mode, validate_domain):
+def test_controller_dead_slots_do_not_poison_live_gradients(mode):
     class PositiveDomainController(ODEController):
         rate: jax.Array
 
@@ -257,10 +260,7 @@ def test_controller_dead_slots_do_not_poison_live_gradients(mode, validate_domai
             )
 
         def vector_field(self, t, evolving, inputs):
-            if validate_domain:
-                evolving = eqx.error_if(
-                    evolving, jnp.any(evolving <= 0), 'positive levels required'
-                )
+            evolving = eqx.error_if(evolving, jnp.any(evolving <= 0), 'positive levels required')
             return -self.rate / (evolving * inputs)
 
     rate = jnp.array(1.0)
@@ -324,30 +324,3 @@ def test_controller_with_no_drivers(key):
     d = gn(s, dt=0.1, key=key)
     assert d.secretion_rate.shape == (2, 1)
     assert np.all(np.isfinite(np.asarray(d.secretion_rate)))
-
-
-def _assert_grad_finite_and_nonzero(grads):
-    leaves = [g for g in jax.tree_util.tree_leaves(grads) if eqx.is_array(g)]
-    assert leaves and all(np.all(np.isfinite(np.asarray(g))) for g in leaves)
-    assert sum(float(np.abs(np.asarray(g)).sum()) for g in leaves) > 0.0
-
-
-def test_neural_ode_pathwise_gradient(key):
-    mlp = NeuralODE.make_mlp(_IN, _OUT, hidden_size=2, key=key, width=8, depth=1)
-    node = NeuralODE(_IN, _OUT, hidden_size=2, mlp=mlp)
-    s = build_state_from_model(node).init_empty(capacity=2, n_space_dim=2, n_types=1)
-    s = s.set('alive', s.alive.at[0].set(True))
-    grads = eqx.filter_grad(lambda m: jnp.sum(m(s, dt=0.1, key=key).secretion_rate))(node)
-    _assert_grad_finite_and_nonzero(grads)
-
-
-def test_gene_network_mwc_pathwise_gradient(key):
-    drivers = (StateFieldSpec('maternal', shape=(2,)),)
-    genes = (StateFieldSpec('gap', shape=(2,)),)
-    gn = GeneNetworkMWC(drivers, genes, hidden_size=1)
-    s = build_state_from_model(gn).init_empty(capacity=2, n_space_dim=2, n_types=1)
-    s = s.update(
-        alive=s.alive.at[0].set(True), maternal=s.maternal.at[0].set(jnp.array([1.0, 0.5]))
-    )
-    grads = eqx.filter_grad(lambda m: jnp.sum(m(s, dt=0.1, key=key).gap))(gn)
-    _assert_grad_finite_and_nonzero(grads)

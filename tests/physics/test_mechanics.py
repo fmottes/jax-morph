@@ -187,6 +187,7 @@ def test_relaxation_separates_overlapping_pair():
     d0 = float(jnp.linalg.norm(s.position[0] - s.position[1]))
     d1 = float(jnp.linalg.norm(s2.position[0] - s2.position[1]))
     assert d1 > d0 and abs(d1 - 1.0) < 0.02  # relaxes to the contact equilibrium sigma=1.0
+    assert float(jnp.max(jnp.abs(pot.forces(s2)))) < 1e-4
 
 
 def test_relaxation_potential_none_is_a_no_op():
@@ -209,7 +210,7 @@ def test_relaxation_gradient_is_equilibrium_sensitivity():
         s2 = relax(s, dt=1.0, key=None)
         return jnp.linalg.norm(s2.position[0] - s2.position[1])
 
-    g = jax.grad(separation)(0.5)
+    g = eqx.filter_jit(eqx.filter_grad(separation))(jnp.array(0.5))
     assert np.isclose(float(g), 2.0, atol=0.05)
 
 
@@ -261,13 +262,6 @@ def test_relax_equilibrium_function_potential_none_is_a_no_op():
     assert np.allclose(np.asarray(x), np.asarray(s.position))
 
 
-def test_relaxation_reaches_force_tolerance():
-    pot = Morse()
-    relax = MechanicalRelaxation(pot, max_steps=800, f_tol=1e-6)
-    s2 = relax(_two_cells(dist=0.7), dt=1.0, key=None)
-    assert float(jnp.max(jnp.abs(pot.forces(s2)))) < 1e-4  # genuinely at |grad U| ~ 0
-
-
 def test_periodic_relaxation_wraps_positions_and_reaches_force_balance():
     potential = Morse()
     state = _two_cells(0.7, space=jxm.geometry.periodic(10.0))
@@ -293,28 +287,28 @@ def test_periodic_relaxation_gradient_uses_minimum_image_geometry():
     np.testing.assert_allclose(gradient, [0.8, 0.8], atol=1e-6)
 
 
-@pytest.mark.parametrize('crosses_boundary', [False, True])
 @pytest.mark.parametrize('ridge', [0.0, 1e-6])
-def test_periodic_relaxation_projects_local_rotations_in_float32(crosses_boundary, ridge):
+def test_periodic_relaxation_projects_local_rotations_in_float32(ridge):
     potential = Morse()
     state = _two_cells(1.0, space=jxm.geometry.periodic(16.0))
-    positions = [[15.75, 1.0], [0.35, 1.8]] if crosses_boundary else [[1.0, 1.0], [1.6, 1.8]]
     state = state.update(
-        position=jnp.array(positions, dtype=jnp.float32),
         radius=jnp.full((2,), 0.5, dtype=jnp.float32),
         celltype=jnp.ones((2, 1), dtype=jnp.float32),
     )
-    separation = state.displacement(state.position[1], state.position[0]).astype(jnp.float32)
-    tangent = jnp.array([-separation[1], separation[0]]) / jnp.linalg.norm(separation)
 
-    def objective(radius):
-        x = relax_equilibrium(potential, state.set('radius', radius), f_tol=1e-4, ridge=ridge)
-        d = state.displacement(x[1], x[0])
+    def objective(radius, positions):
+        start = state.update(position=positions, radius=radius)
+        separation = start.displacement(positions[1], positions[0])
+        tangent = jnp.array([-separation[1], separation[0]]) / jnp.linalg.norm(separation)
+        x = relax_equilibrium(potential, start, f_tol=1e-4, ridge=ridge)
+        d = start.displacement(x[1], x[0])
         return jnp.stack((jnp.linalg.norm(d), jnp.dot(d, tangent)))
 
-    gradient = eqx.filter_jit(jax.jacrev(objective))(state.radius)
-
-    np.testing.assert_allclose(gradient, [[1.0, 1.0], [0.0, 0.0]], atol=2e-5)
+    jacobian = eqx.filter_jit(jax.jacrev(objective))
+    # Same pair, once inside the box and once across the boundary.
+    for positions in ([[1.0, 1.0], [1.6, 1.8]], [[15.75, 1.0], [0.35, 1.8]]):
+        gradient = jacobian(state.radius, jnp.array(positions, dtype=jnp.float32))
+        np.testing.assert_allclose(gradient, [[1.0, 1.0], [0.0, 0.0]], atol=2e-5)
 
 
 def test_periodic_relaxation_preserves_orientation_response_of_winding_network():

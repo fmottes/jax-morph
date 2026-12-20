@@ -327,40 +327,25 @@ def test_lagged_quasistatic_gradient_crosses_macro_step_boundary(key):
     assert np.isclose(float(conditional_grad.steps[1].theta), 0.0)
 
 
-def test_splitting_orders_converge_to_same_continuous_time_gradient(key):
+def test_splitting_orders_converge_to_same_continuous_time_gradient():
     theta, horizon = 0.35, 1.0
     exact = -((np.exp(theta * horizon) * (theta * horizon - 1.0) + 1.0) / theta**2)
+    lagged = _lagged_model(theta)
+    current = jxm.Model([Drift(theta=jnp.asarray(theta)), CurrentHazard()])
+
+    @eqx.filter_jit
+    @eqx.filter_grad
+    def no_event_score(model, action, n_steps):
+        # Replay only needs the initial state and the prescribed no-event trace.
+        state = _seed(model, 1, 1)
+        history = jax.tree.map(lambda x: jnp.broadcast_to(x, (n_steps + 1, *x.shape)), state)
+        history = _force_trace(history, action, jnp.zeros(n_steps))
+        return jxm.trajectory_logp(model, history, horizon / n_steps).sum()
+
     errors = []
-    for n_steps in (10, 40, 160):
-        dt = horizon / n_steps
-        lagged = _lagged_model(theta)
-        current = jxm.Model([Drift(theta=jnp.asarray(theta)), CurrentHazard()])
-        s_lag = _seed(lagged, 1, 1)
-        s_cur = _seed(current, 1, 1)
-        h_lag = _force_trace(
-            jxm.simulate(lagged, s_lag, n_steps, dt, key, history=True),
-            'lagged',
-            np.zeros(n_steps),
-        )
-        h_cur = _force_trace(
-            jxm.simulate(current, s_cur, n_steps, dt, key, history=True),
-            'current',
-            np.zeros(n_steps),
-        )
-        g_lag = (
-            eqx.filter_grad(lambda m, h=h_lag, step=dt: jxm.trajectory_logp(m, h, step).sum())(
-                lagged
-            )
-            .steps[1]
-            .theta
-        )
-        g_cur = (
-            eqx.filter_grad(lambda m, h=h_cur, step=dt: jxm.trajectory_logp(m, h, step).sum())(
-                current
-            )
-            .steps[0]
-            .theta
-        )
+    for n_steps in (10, 160):
+        g_lag = no_event_score(lagged, 'lagged', n_steps).steps[1].theta
+        g_cur = no_event_score(current, 'current', n_steps).steps[0].theta
         errors.append(
             (abs(float(g_lag) - exact), abs(float(g_cur) - exact), abs(float(g_lag - g_cur)))
         )

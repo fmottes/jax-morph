@@ -132,13 +132,21 @@ def test_fire_checks_skin_capacity():
     )
     pot = p.SoftSphere(neighbors=NeighborConfig(1.0, 1, dr_threshold=0.2, cell_capacity=3))
     with pytest.raises(Exception, match='max_neighbors'):
-        p.relax_equilibrium(pot, state).block_until_ready()
+        eqx.filter_jit(p.relax_equilibrium)(pot, state).block_until_ready()
+
+
+@eqx.filter_jit
+def _project(state, v, potential):
+    from jax_morph.physics.mechanics import relaxation
+
+    config = potential.neighbors
+    idx = jxm.geometry.neighbor_indices(state, config) if config else None
+    basis, groups = relaxation._equilibrium_modes(potential, state, state.position, idx)
+    return relaxation._project(v, state.alive, basis, groups), basis
 
 
 @pytest.mark.parametrize('dim', [2, 3])
 def test_periodic_winding_projection(dim):
-    from jax_morph.physics.mechanics import relaxation
-
     # A periodic ring winds along the diagonal. Its bonds have zero slope but
     # nonzero stiffness at contact. The ramp exercises all projection directions.
     pos = jnp.arange(5.0)[:, None] * jnp.array([0.6, 0.8, 0.0][:dim])
@@ -146,17 +154,16 @@ def test_periodic_winding_projection(dim):
         position=pos, radius=0.5, capacity=7, space=jxm.geometry.periodic([3.0, 4.0, 5.0][:dim])
     )
 
-    def project(config):
-        potential = p.Harmonic(r_cutoff_frac=1.2, neighbors=config)
-        idx = jxm.geometry.neighbor_indices(state, config) if config else None
-        basis, groups = relaxation._equilibrium_modes(potential, state, state.position, idx)
-        if dim == 3:
-            # Rotation about this straight line leaves every point fixed.
-            np.testing.assert_array_equal(basis[3], 0.0)
-        v = jnp.sin(jnp.arange(state.position.size, dtype=pos.dtype)).reshape(state.position.shape)
-        return relaxation._project(v, state.alive, basis, groups)
-
-    np.testing.assert_allclose(project(None), project(NeighborConfig(1.25, 2)), atol=1e-5)
+    v = jnp.sin(jnp.arange(state.position.size, dtype=pos.dtype)).reshape(state.position.shape)
+    dense, basis = _project(state, v, p.Harmonic(r_cutoff_frac=1.2))
+    sparse, sparse_basis = _project(
+        state, v, p.Harmonic(r_cutoff_frac=1.2, neighbors=NeighborConfig(1.25, 2))
+    )
+    if dim == 3:
+        # Rotation about this straight line leaves every point fixed.
+        np.testing.assert_array_equal(basis[3], 0.0)
+        np.testing.assert_array_equal(sparse_basis[3], 0.0)
+    np.testing.assert_allclose(dense, sparse, atol=1e-5)
 
 
 def test_batched_sparse_relaxation_gradients():
@@ -212,7 +219,9 @@ def test_fire_rebuild_detects_new_contacts():
 
     # The third particle starts outside the buffered list, then enters contact.
     def relax(config):
-        return p.relax_equilibrium(p.SoftSphere(neighbors=config), state, f_tol=1e-5)
+        return eqx.filter_jit(p.relax_equilibrium)(
+            p.SoftSphere(neighbors=config), state, f_tol=1e-5
+        )
 
     dense, sparse = relax(None), relax(config)
     assert sparse[2, 0] > state.position[2, 0]
@@ -267,7 +276,9 @@ def test_fire_rebuild_at_exact_half_skin():
     pot = p.Harmonic(r_cutoff_frac=1.25, neighbors=NeighborConfig(1.25, 1, 0.125))
     opts = p.RelaxationOptions(dt_start=1.0, dt_max=1.0, alpha_start=0.0)
     with pytest.raises(Exception, match='max_neighbors'):
-        p.relax_equilibrium(pot, state, max_steps=1, solver_options=opts).block_until_ready()
+        eqx.filter_jit(p.relax_equilibrium)(
+            pot, state, max_steps=1, solver_options=opts
+        ).block_until_ready()
 
 
 def test_skin_roundoff_does_not_lose_contact():
@@ -279,7 +290,7 @@ def test_skin_roundoff_does_not_lose_contact():
 
         def solve(config):
             pot = p.Harmonic(r_cutoff_frac=1.2, neighbors=config)
-            return p.relax_equilibrium(
+            return eqx.filter_jit(p.relax_equilibrium)(
                 pot, state, max_steps=1, f_tol=0.0, solver_options=opts, return_residual=True
             )
 
@@ -332,8 +343,6 @@ def test_all_dead_relaxation():
 
 
 def test_disconnected_winding_components_with_dead_slots():
-    from jax_morph.physics.mechanics import relaxation
-
     # Two parallel rings cross the x boundary, with empty slots between them.
     state = jxm.build_state_from_model(jxm.Model([])).init_empty(
         capacity=12, n_space_dim=3, n_types=1, space=jxm.geometry.periodic([4.0, 8.0, 8.0])
@@ -342,10 +351,7 @@ def test_disconnected_winding_components_with_dead_slots():
     pos = jnp.stack((slots // 3, 3 * (slots % 3), 0.2 * (slots // 3 % 2)), axis=1)
     state = state.update(position=pos, alive=slots % 3 != 2, radius=jnp.full(12, 0.5))
 
-    def project(config):
-        pot = p.Harmonic(r_cutoff_frac=1.3, neighbors=config)
-        idx = jxm.geometry.neighbor_indices(state, config) if config else None
-        basis, groups = relaxation._equilibrium_modes(pot, state, pos, idx)
-        return relaxation._project(jnp.sin(pos + 1), state.alive, basis, groups)
-
-    np.testing.assert_allclose(project(NeighborConfig(1.3, 2)), project(None), atol=1e-5)
+    v = jnp.sin(pos + 1)
+    dense, _ = _project(state, v, p.Harmonic(r_cutoff_frac=1.3))
+    sparse, _ = _project(state, v, p.Harmonic(r_cutoff_frac=1.3, neighbors=NeighborConfig(1.3, 2)))
+    np.testing.assert_allclose(sparse, dense, atol=1e-5)
