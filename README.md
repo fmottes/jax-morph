@@ -86,6 +86,10 @@ sim_key = jax.random.PRNGKey(0)
 final_state = jxm.simulate(model, state, n_steps=20, dt=0.1, key=sim_key)
 ```
 
+For larger populations, try [neighbor lists](jax_morph/guides/neighbors.md).
+For example, with cell radii up to 0.5, you can replace `SoftSphere()` above with
+`SoftSphere(neighbors=jxm.geometry.NeighborConfig(r_cutoff=1.0, max_neighbors=32))`.
+
 See the [documentation](https://fmottes.github.io/jax-morph/index.html) and [example notebooks](https://fmottes.github.io/jax-morph/example-notebooks/index.html) for more.
 
 ---
@@ -98,6 +102,7 @@ installed API version:
 import jax_morph as jxm
 
 jxm.guides.list_guides()
+jxm.guides.guide('neighbors')
 jxm.guides.guide('extending')
 jxm.guides.guide('optimization/pathwise')
 ```

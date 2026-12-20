@@ -202,6 +202,25 @@ class Repel(jxm.SimulationStep):
         return state.deltas(position=total * dt)
 ```
 
+### Finite-range neighbors
+
+For a short-range interaction, build a fixed-width list inside the step. This example sums
+displacements to live neighbors closer than 1.0 in either free or periodic space.
+
+```python
+config = jxm.geometry.NeighborConfig(r_cutoff=1.0, max_neighbors=32)
+idx = jxm.geometry.neighbor_indices(state, config)
+disp = jxm.geometry.neighbor_displacements(state.position, state.displacement, idx)
+total = jxm.geometry.neighbor_reduce(disp, idx)
+```
+
+Each row excludes the cell itself. Padding uses the sentinel `state.n_cells`. Use safe
+operands before applying nonlinear functions, since masked pairs still undergo evaluation.
+Search supports the built-in spaces in one to three dimensions.
+
+For built-in potentials, pass `neighbors=config` directly to the potential.
+See [Neighbor Lists](neighbors.md) for choosing a cutoff and allowing for growth.
+
 ### Discrete step
 
 Returns the **new state** (a jump: division, death, a reset). Runs in pipeline order. Discrete

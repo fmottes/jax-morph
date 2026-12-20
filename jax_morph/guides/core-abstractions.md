@@ -96,8 +96,9 @@ by physics steps. [`free_space`][geometry] (unbounded) and `periodic(box)` are p
 periodic box, the model wraps positions after applying the summed dynamic displacement. Division and
 mechanical relaxation also wrap positions as they move cells. Pairwise calculations use the
 minimum-image displacement. Custom steps that assign positions directly can use `state.shift` to
-apply a displacement in the chosen space. `neighbor_sum` is a dense pairwise-reduction combinator
-for building custom pairwise layers. Check each step's documentation for compatible spaces.
+apply a displacement in the chosen space. For custom steps, `neighbor_sum` sums contributions
+from all live pairs. For short-range interactions, [neighbor lists](neighbors.md) let you
+use `neighbor_reduce` to sum only nearby contributions.
 
 ## Autodiff primitives
 

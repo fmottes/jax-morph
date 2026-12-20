@@ -37,5 +37,9 @@ For a stochastic model, pass a JAX PRNG key to `simulate`. Set `history=True` wh
 trajectory is needed for analysis, persistence, or `trajectory_logp` scoring. Extract one state with
 `history.frame(i)`, where 0 selects the initial state and -1 selects the final state.
 
+For larger groups of cells, [neighbor lists](neighbors.md) can speed up short-range
+interactions and reduce memory use. If cells grow, choose the search radius using
+their largest expected size.
+
 The [Key Concepts](concepts.md) guide explains the three step types and macro-step
 ordering. [Writing a Custom Step](extending.md) gives the complete extension contract.

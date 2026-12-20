@@ -10,6 +10,7 @@ EXPECTED_GUIDES = [
     'core-abstractions',
     'extending',
     'index',
+    'neighbors',
     'optimization/pathwise',
     'optimization/reinforce',
     'serialization',
@@ -20,6 +21,7 @@ DOC_LINKS = {
     'concepts.md': 'concepts.md',
     'core-abstractions.md': 'core-abstractions.md',
     'extending.md': 'extending.md',
+    'neighbors.md': 'neighbors.md',
     'serialization.md': 'serialization.md',
     'optimization/pathwise.md': 'optimization/pathwise.md',
     'optimization/reinforce.md': 'optimization/reinforce.md',
@@ -33,6 +35,7 @@ def test_guides_are_public_and_discoverable():
 
 def test_guide_reads_root_and_nested_markdown():
     assert jxm.guides.guide().startswith('# jax-morph usage guides')
+    assert jxm.guides.guide('neighbors').startswith('# Neighbor lists')
     assert jxm.guides.guide('extending').startswith('# Writing a custom step')
     assert jxm.guides.guide('optimization/pathwise').startswith('# Pathwise training')
 

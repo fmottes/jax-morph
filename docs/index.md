@@ -20,6 +20,7 @@ the optimization guides for user-written examples.
 
 *   **Differentiable simulation**: differentiate continuous dynamics and model parameters end to
     end with JAX and Equinox.
+*   [**Neighbor lists**](neighbors.md) let large groups of cells check only nearby interactions.
 *   **Composable model steps**: combine quasistatic constraints, dynamic increments, and discrete
     events under one validated state contract.
 *   **Two optimization estimators**: put `simulate` inside a pathwise objective, or sample first and

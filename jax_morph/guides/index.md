@@ -7,6 +7,7 @@ Read one with `jax_morph.guides.guide(name)` and discover names with
 - `basic-usage` - the smallest complete simulation.
 - `concepts` - state synthesis, step types, execution order, and differentiation modes.
 - `core-abstractions` - the primary objects and how they fit together.
+- `neighbors` - using neighbor lists for short-range interactions.
 - `extending` - the complete contract for implementing custom simulation steps.
 - `serialization` - saving and loading models, states, and trajectories.
 - `optimization/pathwise` - differentiating through reparameterized simulations.

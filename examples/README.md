@@ -38,6 +38,9 @@ without running.
   mechanics, saturating growth, and isotropic `Division`. It demonstrates physical icosphere
   snapshots, a fast marker animation of the growing population, shared 3-D limits and camera
   control, and identity-aware radius time series using the public `jxm.viz` API directly.
+- **`07_neighbor_lists.ipynb`** - see which cells interact, compare forces and timings with and
+  without neighbor lists, and watch 2,304 self-propelled cells mix. Check how repulsion affects
+  overlap by differentiating a smaller simulation.
 
 ## Running
 

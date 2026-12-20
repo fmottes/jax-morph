@@ -12,6 +12,7 @@ nav:
 
   - Key Concepts: 'concepts.md'
   - Core Abstractions: 'core-abstractions.md'
+  - Neighbor Lists: 'neighbors.md'
   - Writing Custom Steps: 'extending.md'
   - Serialization: 'serialization.md'
   - Optimization:
@@ -26,6 +27,7 @@ nav:
       - Physics Examples: 'example-notebooks/04_physics_examples.ipynb'
       - Control Examples: 'example-notebooks/05_control_examples.ipynb'
       - 3-D Visualization: 'example-notebooks/06_3d_visualization.ipynb'
+      - Neighbor Lists: 'example-notebooks/07_neighbor_lists.ipynb'
 
   - API Reference:
       - 'api/index.md'
