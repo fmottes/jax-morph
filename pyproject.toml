@@ -1,6 +1,6 @@
 [project]
 name = "jax-morph"
-version = "0.4.0"
+version = "0.5.0"
 description = "Differentiable particle-based physics for proliferating cells and active matter, in JAX."
 authors = [
     { name = "Francesco Mottes", email = "fmottes@seas.harvard.edu" },

@@ -6,7 +6,7 @@ type: software
 authors:
   - given-names: Francesco
     family-names: Mottes
-version: 0.4.0
+version: 0.5.0
 preferred-citation:
   type: article
   title: Engineering morphogenesis of cell clusters with differentiable programming
