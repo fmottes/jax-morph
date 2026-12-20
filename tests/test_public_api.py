@@ -165,3 +165,9 @@ def test_mechanical_reads_deduplicate_shared_couplings():
         'reads=position, radius, alive, active_speed, active_heading  writes='
         in jxm.Model([step]).summary()
     )
+
+
+def test_sparse_geometry_is_public():
+    for name in ('NeighborConfig', 'neighbor_indices', 'neighbor_displacements', 'neighbor_reduce'):
+        assert name in jxm.geometry.__all__
+        assert hasattr(jxm.geometry, name)

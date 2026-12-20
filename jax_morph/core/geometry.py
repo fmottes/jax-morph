@@ -1,12 +1,10 @@
-"""Space (boundary conditions) and dense pairwise geometry.
+"""Space (boundary conditions) and dense or sparse pairwise geometry.
 
 The space (``displacement`` / ``shift``) is injectable at state construction - ``free_space()``
 (default) or ``periodic(box)`` - and physics steps read ``state.displacement``. Whether a given
 physics module is valid in a given space is the user's responsibility; the library does not police
 modeling choices (e.g. the free-space ``FreeScreenedDiffusion`` paired with ``periodic`` is a
-modeling error, documented on the step, not enforced). ``neighbor_sum`` is a dense N x N reduction
-combinator for custom pairwise layers; a sparse/neighbor-list backend would be a future migration of
-it and its callers, not a runtime flag.
+modeling error, documented on the step, not enforced).
 """
 
 import jax
@@ -14,8 +12,18 @@ import jax.numpy as jnp
 import numpy as np
 
 from .ad_utils import _live_operands
+from .neighbors import NeighborConfig, _build
 
-__all__ = ['free_space', 'periodic', 'pairwise_displacements', 'neighbor_sum']
+__all__ = [
+    'free_space',
+    'periodic',
+    'pairwise_displacements',
+    'neighbor_sum',
+    'NeighborConfig',
+    'neighbor_indices',
+    'neighbor_displacements',
+    'neighbor_reduce',
+]
 
 
 def _free_displacement(Ra, Rb):
@@ -218,8 +226,8 @@ def neighbor_sum(pair_values, alive):
 
     ``pair_values`` has shape ``(N, N, *rest)`` and the result is ``(N, *rest)``. A **dense
     reduction combinator** that keeps custom pairwise layers short with uniform alive/self masking.
-    It consumes a materialized dense N x N tensor, so a sparse/neighbor-list backend replaces both
-    it AND its callers - a real future migration, not a drop-in.
+    It consumes a materialized dense N x N tensor, so use ``neighbor_indices`` and
+    ``neighbor_reduce`` instead for short-range interactions.
 
     Args:
         pair_values: Per-pair values of shape ``(N, N, *rest)``.
@@ -233,3 +241,69 @@ def neighbor_sum(pair_values, alive):
     m = jnp.outer(a, a) * (1.0 - jnp.eye(n, dtype=pair_values.dtype))
     m = m.reshape(m.shape + (1,) * (pair_values.ndim - 2))
     return jnp.sum(pair_values * m, axis=1)
+
+
+def _neighbor_indices(positions, state, config, skin=None):
+    box = None
+    if (state.displacement, state.shift) != free_space():
+        key = _periodic_box_key(state.displacement, state.shift)
+        if key is None:
+            raise ValueError('Neighbor lists require free_space() or periodic(box)')
+        box = key[0]
+    radius = config.r_cutoff
+    if skin is not None:
+        # Mechanics filters the candidates again at the physical cutoff. Allow
+        # for rounding in that cutoff and in motion across periodic seams.
+        radius += skin
+        eps = float(jnp.finfo(positions.dtype).eps)
+        radius_eps = float(jnp.finfo(jnp.result_type(state.radius, 1.0)).eps)
+        margin = max(eps, radius_eps) * radius
+        if skin and box is not None:
+            margin += eps * float(np.max(box))
+        radius += 8 * margin
+    return _build(positions, state.alive, state.displacement, box, config, radius)
+
+
+def neighbor_indices(state, config: NeighborConfig):
+    """Find live, non-self neighbors strictly within the configured cutoff.
+
+    Squared distances are compared in the coordinate dtype.
+
+    Args:
+        state: State using free space or a periodic box in one to three dimensions.
+        config: Search settings. This single-use list excludes the relaxation skin.
+
+    Returns:
+        Integer array of shape ``(N, max_neighbors)`` padded with sentinel N.
+        Exceeding either capacity raises an error, including under JIT.
+    """
+    return _neighbor_indices(state.position, state, config)
+
+
+def neighbor_displacements(positions, displacement, idx):
+    """Compute directed displacements for neighbor indices, returning zero at padding.
+
+    Args:
+        positions: Cell coordinates of shape ``(N, d)``.
+        displacement: Built-in space displacement function.
+        idx: Padded indices from ``neighbor_indices``.
+
+    Returns:
+        Array of shape ``(N, K, d)`` in the same convention as ``pairwise_displacements``.
+    """
+    rows = jnp.arange(len(positions))[:, None]
+    return displacement(positions[:, None], positions[jnp.where(idx == len(positions), rows, idx)])
+
+
+def neighbor_reduce(pair_values, idx):
+    """Sum directed pair values over the neighbor axis, ignoring padded entries.
+
+    Args:
+        pair_values: Finite values of shape ``(N, K, *rest)``.
+        idx: Padded indices from ``neighbor_indices``.
+
+    Returns:
+        Array of shape ``(N, *rest)``.
+    """
+    valid = (idx != len(idx)).reshape((*idx.shape, *((1,) * (pair_values.ndim - 2))))
+    return jnp.sum(jnp.where(valid, pair_values, 0), axis=1)
