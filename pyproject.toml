@@ -39,7 +39,7 @@ Documentation = "https://fmottes.github.io/jax-morph/"
 Issues = "https://github.com/fmottes/jax-morph/issues"
 
 [project.optional-dependencies]
-neighbors = ["jax-md>=0.2.8"]   # future sparse/neighbor-list backend (deferred; not used in v1)
+neighbors = []   # compatibility extra; neighbor lists now use core JAX
 viz = [
     "matplotlib>=3.8",
 ]
