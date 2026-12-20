@@ -754,7 +754,7 @@ requires-dist = [
     { name = "jax", specifier = ">=0.4.35" },
     { name = "matplotlib", marker = "extra == 'viz'", specifier = ">=3.8" },
 ]
-provides-extras = ["neighbors", "viz"]
+provides-extras = ["viz"]
 
 [package.metadata.requires-dev]
 dev = [
